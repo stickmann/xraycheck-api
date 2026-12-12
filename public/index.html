@@ -91,6 +91,15 @@
           <button id="refresh" class="ghost">Обновить сейчас</button>
         </div>
         <p id="sub-info" class="muted"></p>
+        <form id="sub-form" class="sub-form" autocomplete="off">
+          <label for="sub-url" class="muted">Ссылка на подписку служебного пользователя <span id="sub-current" class="mono"></span></label>
+          <div class="sub-row">
+            <input id="sub-url" type="url" spellcheck="false" placeholder="https://…">
+            <button id="sub-save" type="submit">Сменить</button>
+          </div>
+          <p id="sub-msg" class="muted"></p>
+          <p class="muted small">Сохраняется, только если по ссылке пришла JSON-подписка. Целиком ссылка не показывается: в ней ключ доступа.</p>
+        </form>
       </div>
     </section>
   </main>

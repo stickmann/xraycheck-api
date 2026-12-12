@@ -43,7 +43,6 @@ services:
     cpus: 0.25
     logging: *logging
     environment:
-      SUBSCRIPTION_URL: ${SUBSCRIPTION_URL:?задайте SUBSCRIPTION_URL в .env}
       SUBSCRIPTION_REFRESH: "600"
       CHECKERS: status=http://checker-status:2112,download=http://checker-download:2112
       CHECKER_USER: admin

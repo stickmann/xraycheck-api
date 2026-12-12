@@ -233,8 +233,13 @@ function renderSettings() {
 
   $('#save').disabled = draftGroups === null && draftBridges === null && draftAuto === null && draftCheckers === null;
   const s = data.subscription;
-  $('#sub-info').textContent = `Подключений: ${data.groups.length}, мостов: ${data.bridges.length}. `
-    + `Чекеры проверяют узлов: ${data.writtenCount}. Последняя успешная загрузка: ${ago(s.lastSuccess)}.`;
+  $('#sub-current').textContent = s.url ? `сейчас ${s.url}` : '';
+  $('#sub-info').textContent = s.url
+    ? `Подключений: ${data.groups.length}, мостов: ${data.bridges.length}. `
+      + `Чекеры проверяют узлов: ${data.writtenCount}. Последняя успешная загрузка: ${ago(s.lastSuccess)}.`
+    : 'Ссылка на подписку не задана — вставьте её ниже.';
+  $('#sub-save').textContent = s.url ? 'Сменить' : 'Сохранить';
+  $('#refresh').disabled = !s.url;
 }
 
 function setDraft(id, field, value) {
@@ -426,6 +431,26 @@ $('#check-now').addEventListener('click', async () => {
     $('#check-msg').textContent = e.message;
   }
   setTimeout(() => { b.disabled = false; $('#check-msg').textContent = ''; }, 30000);
+});
+
+$('#sub-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const b = $('#sub-save');
+  const msg = $('#sub-msg');
+  b.disabled = true;
+  msg.textContent = 'Загружаю подписку…';
+  msg.className = 'muted';
+  try {
+    data = await api('/api/subscription', { url: $('#sub-url').value });
+    $('#sub-url').value = '';
+    msg.textContent = 'Ссылка сохранена, подписка загружена.';
+    render();
+  } catch (e) {
+    msg.textContent = e.message;
+    msg.className = 'err-text';
+  } finally {
+    b.disabled = false;
+  }
 });
 
 $('#refresh').addEventListener('click', async () => {

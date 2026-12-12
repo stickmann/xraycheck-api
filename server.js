@@ -15,7 +15,8 @@ export const config = {
   port: Number(env.PORT || 8080),
   host: env.HOST || '0.0.0.0',
   dataDir: env.DATA_DIR || '/data',
-  subscriptionUrl: env.SUBSCRIPTION_URL || '',
+  // ссылка на подписку задаётся на сайте; переменная нужна только для первого запуска
+  initialSubscriptionUrl: env.SUBSCRIPTION_URL || '',
   // Remnawave отдаёт JSON-конфиги с балансировщиками только «приложениям» с HWID.
   // По умолчанию — те же заголовки, что шлёт xray-checker с SUBSCRIPTION_JSON_FORMAT.
   subscriptionUserAgent: env.SUBSCRIPTION_USER_AGENT || 'Happ/1.0',
@@ -127,7 +128,31 @@ const state = {
   historyDirty: false,
 };
 
-const emptySettings = () => ({ groups: { selected: [], known: [] }, bridges: { selected: [], known: [] }, autoAddNew: true, checkers: {} });
+const emptySettings = () => ({ subscriptionUrl: '', groups: { selected: [], known: [] }, bridges: { selected: [], known: [] }, autoAddNew: true, checkers: {} });
+
+// Ссылка на подписку: только http(s), без пробелов.
+export function validateSubscriptionUrl(v) {
+  if (typeof v !== 'string' || !v.trim()) return { error: 'Вставьте ссылку на подписку' };
+  const s = v.trim();
+  let u;
+  try { u = new URL(s); } catch { return { error: 'Это не ссылка' }; }
+  if (!/^https?:$/.test(u.protocol) || /\s/.test(s) || s.length > 500) return { error: 'Ссылка должна начинаться с http:// или https://' };
+  return { value: s };
+}
+
+// В ответах сайта ссылка не показывается целиком: в ней ключ доступа к VPN.
+export function maskUrl(s) {
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    const parts = u.pathname.split('/');
+    const last = parts.pop() || '';
+    const hidden = last.length > 8 ? `${last.slice(0, 4)}…${last.slice(-4)}` : '…';
+    return `${u.protocol}//${u.host}${parts.join('/')}/${hidden}`;
+  } catch {
+    return '…';
+  }
+}
 
 // Настройки чекеров по умолчанию (совпадают с docker-compose.yml).
 // Проверка скачиванием: чекер качает DOWNLOAD_BYTES, таймаут считается из минимальной скорости.
@@ -214,6 +239,7 @@ async function loadSettings() {
     if (!s.groups || !s.bridges) throw new Error('старый формат');
     const list = (x) => (Array.isArray(x) ? x.filter((v) => typeof v === 'string') : []);
     state.settings = {
+      subscriptionUrl: validateSubscriptionUrl(s.subscriptionUrl).value || '',
       groups: { selected: list(s.groups.selected), known: list(s.groups.known) },
       bridges: { selected: list(s.bridges.selected), known: list(s.bridges.known) },
       autoAddNew: s.autoAddNew !== false,
@@ -281,8 +307,8 @@ async function writeCheckerFile() {
   state.writtenCount = expected.size;
 }
 
-async function fetchSubscription() {
-  const res = await fetch(config.subscriptionUrl, {
+async function fetchSubscription(url) {
+  const res = await fetch(url, {
     headers: {
       'User-Agent': config.subscriptionUserAgent,
       Accept: 'application/json, */*',
@@ -334,7 +360,8 @@ export function refreshSubscription() {
   refreshing ??= (async () => {
     state.subscription.lastFetch = Date.now();
     try {
-      const body = await fetchSubscription();
+      if (!state.settings.subscriptionUrl) throw new Error('ссылка не задана — вставьте её в настройках');
+      const body = await fetchSubscription(state.settings.subscriptionUrl);
       const groups = parseSubscription(body);
       if (!groups.length) throw new Error('в подписке нет ни одного подключения');
       await writeAtomic('subscription.json', body);
@@ -471,7 +498,7 @@ export async function buildState() {
     limits: LIMITS,
     downloadBytes: DOWNLOAD_BYTES,
     settings: { autoAddNew: state.settings.autoAddNew },
-    subscription: state.subscription,
+    subscription: { ...state.subscription, url: maskUrl(state.settings.subscriptionUrl) },
     writtenCount: state.writtenCount,
     warning: state.warning,
     now: Date.now(),
@@ -582,11 +609,8 @@ function applySelection(kind, wanted, valid) {
 export const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
-    if (url.pathname === '/healthz') {
-      // чекеры стартуют только когда файл с узлами готов
-      try { await fs.access(file('nodes.json')); return send(res, 200, 'ok', 'text/plain'); }
-      catch { return send(res, 503, 'nodes.json ещё не создан', 'text/plain; charset=utf-8'); }
-    }
+    // чекеры ждут файл с узлами сами (runner/run-checker.sh), поэтому панель здорова и без подписки
+    if (url.pathname === '/healthz') return send(res, 200, 'ok', 'text/plain');
     if (!authorized(req)) {
       res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="xraycheck", charset="UTF-8"' });
       return res.end('Unauthorized');
@@ -643,6 +667,23 @@ export const server = http.createServer(async (req, res) => {
       return send(res, 200, await buildState());
     }
     if (req.method === 'GET' && url.pathname === '/api/history') return send(res, 200, buildHistory());
+    if (req.method === 'POST' && url.pathname === '/api/subscription') {
+      // новую ссылку сначала проверяем: сохраняем, только если по ней пришла рабочая JSON-подписка
+      const v = validateSubscriptionUrl((await readJson(req)).url);
+      if (v.error) return send(res, 400, { error: v.error });
+      let groups;
+      try {
+        groups = parseSubscription(await fetchSubscription(v.value));
+      } catch (e) {
+        return send(res, 400, { error: `Подписка не загрузилась: ${e.message}. Ссылка не сохранена.` });
+      }
+      if (!groups.length) return send(res, 400, { error: 'В подписке нет ни одного подключения. Ссылка не сохранена.' });
+      await refreshing; // обновление по старой ссылке не должно перезаписать новую
+      state.settings.subscriptionUrl = v.value;
+      await saveSettings();
+      await refreshSubscription();
+      return send(res, 200, await buildState());
+    }
     if (req.method === 'POST' && url.pathname === '/api/refresh') {
       await refreshSubscription();
       return send(res, 200, await buildState());
@@ -655,11 +696,18 @@ export const server = http.createServer(async (req, res) => {
 });
 
 export async function start() {
-  if (!config.subscriptionUrl) throw new Error('SUBSCRIPTION_URL не задан');
   if (!config.checkers.length) console.warn('CHECKERS не задан: результаты проверок показываться не будут');
   if (!config.webPass) console.warn('WEB_PASSWORD не задан: панель открыта без пароля');
   await fs.mkdir(config.dataDir, { recursive: true });
   const hadSettings = await loadSettings();
+  if (!state.settings.subscriptionUrl && config.initialSubscriptionUrl) {
+    const v = validateSubscriptionUrl(config.initialSubscriptionUrl);
+    if (v.value) {
+      state.settings.subscriptionUrl = v.value;
+      await saveSettings();
+      console.log('Ссылка на подписку взята из SUBSCRIPTION_URL и сохранена в настройках; дальше меняйте её на сайте');
+    }
+  }
   await writeCheckerEnvFiles();
   await loadHistory();
   await refreshSubscription();

@@ -39,3 +39,13 @@ test('настройки чекеров: проверка значений', () 
   assert.ok(validateCheckers({ status: { timeout: 10, url: 'https://www.youtube.com/generate_204' } }).value);
   assert.equal(downloadTimeout(1), 11);
 });
+
+test('ссылка на подписку: проверка и маскировка', async () => {
+  const { validateSubscriptionUrl, maskUrl } = await import('../server.js');
+  assert.ok(validateSubscriptionUrl('').error);
+  assert.ok(validateSubscriptionUrl('ftp://x/y').error);
+  assert.ok(validateSubscriptionUrl('не ссылка').error);
+  assert.equal(validateSubscriptionUrl(' https://sub.example.com/abcd1234efgh ').value, 'https://sub.example.com/abcd1234efgh');
+  assert.equal(maskUrl('https://sub.example.com/abcd1234efgh'), 'https://sub.example.com/abcd…efgh');
+  assert.equal(maskUrl('https://sub.example.com/p/short'), 'https://sub.example.com/p/…');
+});

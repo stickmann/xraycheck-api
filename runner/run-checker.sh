@@ -11,6 +11,7 @@
 #                                       чекер, а он при старте сразу проверяет все узлы
 set -u
 SETTINGS="${DATA_DIR:-/data}/checker-${CHECKER_ID:?CHECKER_ID не задан}.env"
+NODES="${DATA_DIR:-/data}/nodes.json"
 BIN="${XRAY_CHECKER_BIN:-/usr/bin/xray-checker}"
 child=""
 
@@ -59,6 +60,15 @@ start_child() {
   ) &
   child=$!
 }
+
+# список узлов пишет панель, когда загрузит подписку; без него чекер не запустится
+if [ ! -s "$NODES" ]; then
+  echo "run-checker: жду список узлов — задайте ссылку на подписку на сайте"
+  while [ ! -s "$NODES" ]; do
+    sleep 5 &
+    wait $!
+  done
+fi
 
 current=$(fingerprint)
 start_child
