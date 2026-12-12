@@ -4,8 +4,8 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 let data = null;
-let history = null;
-let histChecker = null;
+let details = null; // подробности для раскрытых строк
+const expanded = new Set(JSON.parse(localStorage.getItem('xc-expanded') || '[]'));
 let draftGroups = null; // несохранённые настройки
 let draftBridges = null;
 let draftAuto = null;
@@ -61,7 +61,6 @@ function pctText(p) {
   if (p >= 99.95) return '100 %';
   return `${num(p >= 99 ? p.toFixed(2) : p.toFixed(1))} %`;
 }
-const pctClass = (p) => (p === null ? '' : p >= 99 ? 'good' : p >= 95 ? 'mid' : 'low');
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} : {
@@ -84,23 +83,6 @@ function renderAlerts() {
   $('#alerts').innerHTML = a.map(([t, m]) => `<div class="alert ${t}">${esc(m)}</div>`).join('');
 }
 
-function mark(r, small) {
-  if (!r) return `<span class="st wait"><span class="dot"></span>${small ? '—' : 'нет данных'}</span>`;
-  if (!r.lastCheck) return `<span class="st wait"><span class="dot"></span>${small ? 'ждёт' : 'ожидает проверки'}</span>`;
-  const pend = r.pending ? ' pending' : '';
-  const chk = r.pending ? '<span class="chk">проверяется</span>' : '';
-  return r.online
-    ? `<span class="st ok${pend}"><span class="dot"></span>${r.latencyMs} мс${chk}</span>`
-    : `<span class="st bad${pend}"><span class="dot"></span>недоступен${chk}</span>`;
-}
-
-function cell(member) {
-  const [first, ...rest] = active();
-  if (!first) return '—';
-  return mark(member.results[first.id]) + rest.map((c) =>
-    `<span class="line2"><span class="mlabel">${esc(c.label.toLowerCase())}</span>${mark(member.results[c.id], true)}</span>`).join('');
-}
-
 const isDown = (m) => Object.values(m.results).some((r) => r && r.lastCheck && !r.online);
 function rowState(ms) {
   const down = ms.filter(isDown).length;
@@ -108,6 +90,31 @@ function rowState(ms) {
   return down === ms.length ? 'down' : 'degraded';
 }
 const lastOf = (ms) => Math.max(0, ...ms.flatMap((m) => Object.values(m.results).filter((r) => !r?.pending).map((r) => (r?.lastCheck || 0) * 1000)));
+const bridgeLabel = (host) => data.bridges.find((b) => b.host === host)?.label || host;
+const tm = (sec) => new Date(sec * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+
+// цвет одной проверки: ok — работает, warn — медленно, bad — ошибка, none — не было
+const level = (ok, latencyMs) => (!ok ? 'bad' : latencyMs > data.slowMs ? 'warn' : 'ok');
+
+function cellTitle(c) {
+  if (c.id === 'download') return `Скачивание 1 МБ не медленнее ${num(c.settings.minSpeed)} Мбит/с. Число — время до первого байта: скорость xray-checker не сообщает.`;
+  return `Доступность: ${c.settings.url}. Число — время ответа.`;
+}
+
+function checkCell(m, c, extra = '') {
+  const r = m.results[c.id];
+  const recent = m.recent?.[c.id] || [];
+  const dots = Array.from({ length: 10 }, (_, i) => recent[i - (10 - recent.length)]);
+  const dotsHtml = dots.map((x) => (x
+    ? `<i class="h ${level(x.ok, x.latencyMs)}" title="${tm(x.t)} · ${x.ok ? `${x.latencyMs} мс` : 'ошибка'}"></i>`
+    : '<i class="h none" title="проверки ещё не было"></i>')).join('');
+  let v;
+  if (!r?.lastCheck) v = `<span class="v muted">${r ? 'ждёт' : '—'}</span>`;
+  else if (!r.online) v = '<span class="v t-bad">ошибка</span>';
+  else v = `<span class="v t-${level(true, r.latencyMs)}">${r.latencyMs} мс</span>`;
+  const pend = r?.pending ? ' pending' : '';
+  return `<td class="cc${extra}${pend}" title="${esc(cellTitle(c))}">${v}${r?.pending ? '<span class="chk">проверяется</span>' : ''}<span class="hist">${dotsHtml}</span></td>`;
+}
 
 function renderStatus() {
   const checkers = active();
@@ -126,50 +133,132 @@ function renderStatus() {
       <div class="sub">${esc(sub)}</div></div>`;
   }).join('') || '<div class="card"><div class="label">Все проверки выключены</div></div>';
 
-  const first = checkers[0];
-  const head = bridges.map((b) => {
-    const ms = groups.filter((g) => !g.standalone).map((g) => g.members.find((m) => m.host === b.host)).filter((m) => m?.checked);
-    const vals = first ? ms.map((m) => m.results[first.id]).filter((r) => r && r.lastCheck) : [];
-    const up = vals.filter((r) => r.online).length;
-    const down = vals.length > 0 && up === 0;
-    return `<th class="${down ? 'bridge-down' : ''}">${esc(b.label)}${b.self ? '<span class="badge" title="Мост — этот же сервер">самопроверка</span>' : ''}
-      ${b.label !== b.host ? `<span class="host-sub">${esc(b.host)}</span>` : ''}
-      ${vals.length ? `<span class="col-sum">${up} / ${ms.length}</span>` : ''}</th>`;
-  }).join('');
-  const cols = bridges.length || 1;
-  $('#status-table thead').innerHTML = `<tr><th>Подключение</th>${head || '<th></th>'}<th>Проверено</th></tr>`;
+  const nc = Math.max(1, checkers.length);
+  const ncols = 2 + Math.max(1, bridges.length) * nc;
+  const two = checkers.length > 1;
+  const bridgeHead = bridges.map((b) => `<th colspan="${nc}" class="bh sep">${esc(b.label)}${b.self ? '<span class="badge" title="Мост — этот же сервер">самопроверка</span>' : ''}
+      ${b.label !== b.host ? `<span class="host-sub">${esc(b.host)}</span>` : ''}</th>`).join('') || `<th colspan="${nc}"></th>`;
+  const sub = two ? `<tr class="subh">${(bridges.length ? bridges : [null]).map(() => checkers.map((c, i) => `<th class="${i ? '' : 'sep'}">${esc(c.label.toLowerCase())}</th>`).join('')).join('')}</tr>` : '';
+  const rs = two ? ' rowspan="2"' : '';
+  $('#status-table thead').innerHTML = `<tr><th${rs}>Подключение</th>${bridgeHead}<th${rs}>Проверено</th></tr>${sub}`;
 
+  const cellsFor = (m) => checkers.map((c, i) => checkCell(m, c, i ? '' : ' sep')).join('') || '<td class="sep"></td>';
   const rows = [];
+  const row = (g, ms, cells) => {
+    const open = expanded.has(g.key);
+    rows.push(`<tr class="grow ${rowState(ms)}${open ? ' opened' : ''}" data-g="${esc(g.key)}">
+      <td class="name"><span class="arr">${open ? '▾' : '▸'}</span>${esc(g.name)}${g.standalone ? `<span class="host-sub">${esc(g.members[0].host)}</span>` : ''}</td>
+      ${cells}<td class="num muted">${ago(lastOf(ms))}</td></tr>`);
+    if (open) rows.push(`<tr class="detail"><td colspan="${ncols}">${detailBlock(g)}</td></tr>`);
+  };
   const balanced = groups.filter((g) => !g.standalone);
   const single = groups.filter((g) => g.standalone);
   for (const g of balanced) {
     const ms = g.members.filter((m) => m.checked);
     const cells = bridges.map((b) => {
       const m = g.members.find((x) => x.host === b.host);
-      return m?.checked ? `<td class="cell">${cell(m)}</td>` : '<td class="off">—</td>';
+      return m?.checked ? cellsFor(m) : `<td class="off sep" colspan="${nc}">—</td>`;
     }).join('');
-    rows.push(`<tr class="${rowState(ms)}"><td class="name">${esc(g.name)}</td>${cells || '<td></td>'}<td class="num muted">${ago(lastOf(ms))}</td></tr>`);
+    row(g, ms, cells || `<td colspan="${nc}"></td>`);
   }
   if (single.length) {
-    if (balanced.length) rows.push(`<tr class="section"><td colspan="${cols + 2}">Отдельные подключения</td></tr>`);
+    if (balanced.length) rows.push(`<tr class="section"><td colspan="${ncols}">Отдельные подключения</td></tr>`);
     for (const g of single) {
       const m = g.members[0];
-      rows.push(`<tr class="${rowState([m])}"><td class="name">${esc(g.name)}</td>
-        <td class="cell" colspan="${cols}">${cell(m)} <span class="muted">· ${esc(m.host)}</span></td>
-        <td class="num muted">${ago(lastOf([m]))}</td></tr>`);
+      const rest = (Math.max(1, bridges.length) - 1) * nc;
+      row(g, [m], cellsFor(m) + (rest ? `<td colspan="${rest}"></td>` : ''));
     }
   }
-  $('#status-table tbody').innerHTML = rows.join('') || `<tr><td colspan="${cols + 2}" class="muted">Ничего не выбрано. Откройте «Настройки».</td></tr>`;
+  $('#status-table tbody').innerHTML = rows.join('') || `<tr><td colspan="${ncols}" class="muted">Ничего не выбрано. Откройте «Настройки».</td></tr>`;
 
   const legend = [];
-  if (checkers.length > 1) legend.push(`В ячейке сверху — ${checkers[0].label.toLowerCase()}, ниже — ${checkers.slice(1).map((c) => c.label.toLowerCase()).join(', ')}.`);
   if (bridges.some((b) => b.self)) legend.push('«Самопроверка»: этот мост — тот же сервер, где работает панель. Колонка показывает путь от моста до зарубежного узла, но не то, доступен ли мост клиентам.');
-  if (bridges.length) legend.push('Жёлтое подключение — часть мостов не работает, но балансировщик уводит клиентов на живые; красное — не работает ни один. Если красная вся колонка — недоступен сам мост.');
-  $('#legend').textContent = legend.join(' ');
+  if (bridges.length) legend.push('Жёлтое подключение — часть мостов не работает, но балансировщик уводит клиентов на живые; красное — не работает ни один.');
+  $('#legend').innerHTML = `<span>Нажмите на подключение, чтобы раскрыть подробности. Кружки — последние 10 проверок, справа самая свежая:</span>
+    <span><i class="h ok"></i>работает</span><span><i class="h warn"></i>медленно, дольше ${num(data.slowMs / 1000)} с</span>
+    <span><i class="h bad"></i>ошибка</span><span><i class="h none"></i>ещё не проверялось</span>`
+    + (legend.length ? `<span class="legend-text">${esc(legend.join(' '))}</span>` : '');
 
   const off = data.groups.length - groups.length;
   $('#status-foot').textContent = `Обновлено ${new Date(data.now).toLocaleTimeString('ru-RU')}` + (off ? ` · подключений не проверяется: ${off}` : '');
 }
+
+// ---------- подробности по подключению ----------
+
+function bars(hours) {
+  return `<div class="bars">${hours.map((h) => {
+    const span = `${tm(h.t)}–${tm(h.t + 3600)}`;
+    if (!h.total) return `<b class="none" title="${span} · проверок не было"></b>`;
+    const fails = h.total - h.ok;
+    const cls = fails ? 'bad' : level(true, h.avgLatencyMs);
+    // сбои — высота по доле ошибок (не ниже 40 %), иначе — по задержке
+    const height = fails ? Math.max(40, (fails / h.total) * 100) : Math.max(15, Math.min(100, (h.avgLatencyMs / (data.slowMs * 1.5)) * 100));
+    const title = `${span} · проверок: ${h.total}${fails ? `, ошибок: ${fails}` : ''}${h.avgLatencyMs !== null ? ` · ≈ ${h.avgLatencyMs} мс` : ''}`;
+    return `<b class="${cls}" style="height:${Math.round(height)}%" title="${title}"></b>`;
+  }).join('')}</div>`;
+}
+
+function detailBlock(g) {
+  const d = details?.groups.find((x) => x.key === g.key);
+  if (!d) return '<div class="muted dload">Загрузка…</div>';
+  const checkers = active();
+  const now = details.now / 1000;
+  const cards = d.members.map((m) => {
+    const since = Math.min(...checkers.map((c) => m.checks[c.id]?.openSince ?? Infinity));
+    const down = Number.isFinite(since);
+    const title = g.standalone ? esc(m.host) : esc(bridgeLabel(m.host));
+    const lines = checkers.map((c) => {
+      const x = m.checks[c.id];
+      if (!x) return '';
+      const dp = pct(x.day?.ratio), wp = pct(x.week?.ratio);
+      const lat = x.day?.avgLatencyMs;
+      return `<div class="drow"><span class="dl">${esc(c.label)}</span>
+        <span><span class="up ${dp !== null && dp < 95 ? 'u-bad' : dp !== null && dp < 99 ? 'u-mid' : ''}">${pctText(dp)}</span> <span class="muted">сутки</span> · ${pctText(wp)} <span class="muted">неделя</span></span>
+        <span class="muted r">${lat ? `≈ ${lat} мс` : ''}</span></div>${bars(x.hours)}`;
+    }).join('');
+    return `<div class="dcard${down ? ' dbad' : ''}"><div class="dh">${title}${down ? `<span class="pill">не работает ${duration(now - since)}</span>` : ''}</div>
+      ${lines}<div class="axis"><span>сутки назад</span><span>сейчас</span></div></div>`;
+  }).join('');
+
+  // один и тот же сбой у нескольких проверок — одной строкой
+  const items = [];
+  for (const x of d.incidents) {
+    const prev = items.find((it) => it.host === x.host && Math.abs(it.start - x.start) <= 180);
+    if (prev) {
+      if (!prev.checkers.includes(x.checker)) prev.checkers.push(x.checker);
+      prev.end = prev.end === null || x.end === null ? null : Math.max(prev.end, x.end);
+      prev.start = Math.min(prev.start, x.start);
+    } else items.push({ ...x, checkers: [x.checker] });
+  }
+  const labelOf = (id) => data.checkers.find((c) => c.id === id)?.label.toLowerCase() || id;
+  const inc = items.map((it) => `<li>
+      <span class="when">${it.end === null ? `сейчас, с ${tm(it.start)}` : when(it.start)}</span>
+      <span>${g.standalone ? '' : `через <b>${esc(bridgeLabel(it.host))}</b>`}</span>
+      <span class="muted">${esc(it.checkers.map(labelOf).join(', '))}</span>
+      <span class="dur${it.end === null ? ' t-bad' : ''}">${it.end === null ? `идёт ${duration(now - it.start)}` : duration(it.end - it.start)}</span></li>`).join('')
+    || `<li class="muted">Сбоев не было. Сбой — ${details.failsToOpen} и больше неудачных проверок подряд.</li>`;
+
+  return `<div class="dgrid">${cards || '<div class="muted">Нет проверяемых узлов</div>'}</div>
+    <div class="dsub">Сбои за 7 дней</div><ul class="dinc">${inc}</ul>`;
+}
+
+async function loadDetails() {
+  if (!expanded.size) return;
+  try {
+    details = await api('/api/details');
+    if (data) renderStatus();
+  } catch { /* покажем при следующем обновлении */ }
+}
+
+$('#status-table').addEventListener('click', (e) => {
+  const tr = e.target.closest('tr.grow');
+  if (!tr) return;
+  const key = tr.dataset.g;
+  if (expanded.has(key)) expanded.delete(key); else expanded.add(key);
+  localStorage.setItem('xc-expanded', JSON.stringify([...expanded]));
+  renderStatus();
+  if (expanded.has(key)) loadDetails();
+});
 
 // ---------- настройки ----------
 
@@ -247,93 +336,6 @@ function setDraft(id, field, value) {
   $('#save-msg').textContent = '';
 }
 
-// ---------- история ----------
-
-function bridgeLabel(host) {
-  return history?.bridges.find((b) => b.host === host)?.label || data?.bridges.find((b) => b.host === host)?.label || host;
-}
-
-function upCell(u) {
-  const d = pct(u?.day?.ratio), w = pct(u?.week?.ratio);
-  if (d === null && w === null) return '<span class="muted">нет данных</span>';
-  return `<span class="up ${pctClass(d)}">${pctText(d)}</span><span class="up-week">7 дней: ${pctText(w)}</span>`;
-}
-
-function renderHistory() {
-  if (!history) return;
-  const ids = history.checkers.map((c) => c.id);
-  if (!ids.includes(histChecker)) histChecker = ids[0] || null;
-  $('#hist-checker').innerHTML = history.checkers.map((c) =>
-    `<button data-hc="${esc(c.id)}" class="${c.id === histChecker ? 'active' : ''}">${esc(c.label)}</button>`).join('');
-
-  const bridges = history.bridges;
-  const balanced = history.groups.filter((g) => !g.standalone);
-  const single = history.groups.filter((g) => g.standalone);
-  const u = (m) => m?.uptime?.[histChecker];
-
-  // мост целиком: все проверки через него, по всем подключениям
-  const total = (host, period) => {
-    let ok = 0, n = 0;
-    for (const g of balanced) {
-      const x = u(g.members.find((m) => m.host === host))?.[period];
-      if (x) { ok += x.ratio * x.checks; n += x.checks; }
-    }
-    return n ? { ratio: ok / n } : null;
-  };
-  $('#hist-table thead').innerHTML = `<tr><th>Подключение</th>${bridges.map((b) => `<th>${esc(b.label)}${b.self ? '<span class="badge">самопроверка</span>' : ''}</th>`).join('')}</tr>`;
-  const rows = [];
-  if (balanced.length && bridges.length) {
-    rows.push(`<tr><td class="name">Мост целиком</td>${bridges.map((b) => `<td class="cell">${upCell({ day: total(b.host, 'day'), week: total(b.host, 'week') })}</td>`).join('')}</tr>`);
-  }
-  for (const g of balanced) {
-    rows.push(`<tr><td class="name">${esc(g.key)}</td>${bridges.map((b) => {
-      const m = g.members.find((x) => x.host === b.host);
-      return m ? `<td class="cell">${upCell(u(m))}</td>` : '<td class="off">—</td>';
-    }).join('')}</tr>`);
-  }
-  if (single.length) {
-    rows.push(`<tr class="section"><td colspan="${bridges.length + 1}">Отдельные подключения</td></tr>`);
-    for (const g of single) rows.push(`<tr><td class="name">${esc(g.key)}</td><td class="cell" colspan="${bridges.length || 1}">${upCell(u(g.members[0]))} <span class="muted">· ${esc(g.members[0].host)}</span></td></tr>`);
-  }
-  $('#hist-table tbody').innerHTML = rows.join('') || '<tr><td class="muted">Пока нет данных</td></tr>';
-  $('#hist-legend').textContent = `Доля удачных проверок за сутки, ниже — за 7 дней. История хранится ${history.keepDays} дней.`;
-
-  // сбои: одновременные сбои одного моста по многим подключениям сворачиваем в одну строку
-  const items = [];
-  for (const x of history.incidents) {
-    const prev = items.find((it) => it.checker === x.checker && it.host === x.host && Math.abs(it.start - x.start) <= 180);
-    if (prev) {
-      prev.groups.push(x.group);
-      prev.end = prev.end === null || x.end === null ? null : Math.max(prev.end, x.end);
-      prev.start = Math.min(prev.start, x.start);
-    } else items.push({ ...x, groups: [x.group] });
-  }
-  const now = history.now / 1000;
-  const labelOf = (id) => history.checkers.find((c) => c.id === id)?.label || id;
-  const many = history.checkers.length > 1;
-  $('#incidents').innerHTML = items.slice(0, 100).map((it) => {
-    const host = bridgeLabel(it.host);
-    const isBridge = history.bridges.some((b) => b.host === it.host);
-    const title = it.groups.length > 1
-      ? `${esc(host)}: не работал для ${it.groups.length} подключений`
-      : `${esc(it.groups[0])}${isBridge ? ` через ${esc(host)}` : ''}`;
-    const sub = [many ? labelOf(it.checker) : '', it.groups.length > 1 ? it.groups.join(', ') : ''].filter(Boolean).join(' · ');
-    const dur = it.end === null
-      ? `<span class="live">продолжается, ${duration(now - it.start)}</span>`
-      : duration(it.end - it.start);
-    return `<li><span class="when">${when(it.start)}</span><span>${title}${sub ? `<span class="sub">${esc(sub)}</span>` : ''}</span><span class="dur">${dur}</span></li>`;
-  }).join('') || `<li class="muted">Сбоев не было. Сбоем считается ${history.failsToOpen} и больше неудачных проверок подряд.</li>`;
-}
-
-async function loadHistory() {
-  try {
-    history = await api('/api/history');
-    renderHistory();
-  } catch (e) {
-    $('#incidents').innerHTML = `<li class="muted">Не удалось загрузить историю: ${esc(e.message)}</li>`;
-  }
-}
-
 // ---------- общее ----------
 
 function render() {
@@ -355,14 +357,8 @@ let currentTab = 'status';
 document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => {
   currentTab = b.dataset.tab;
   document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('active', x === b));
-  for (const t of ['status', 'history', 'settings']) $(`#tab-${t}`).hidden = t !== currentTab;
-  if (currentTab === 'history') loadHistory();
+  for (const t of ['status', 'settings']) $(`#tab-${t}`).hidden = t !== currentTab;
 }));
-
-$('#hist-checker').addEventListener('click', (e) => {
-  const id = e.target.dataset?.hc;
-  if (id) { histChecker = id; renderHistory(); }
-});
 
 const checkedOf = (kind) => new Set([...document.querySelectorAll(`input[data-kind=${kind}]:checked`)].map((i) => i.value));
 
@@ -462,4 +458,5 @@ $('#refresh').addEventListener('click', async () => {
 });
 
 load();
-setInterval(() => { load(); if (currentTab === 'history') loadHistory(); }, 10000);
+loadDetails();
+setInterval(() => { load(); loadDetails(); }, 10000);

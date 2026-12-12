@@ -6,6 +6,8 @@ export const KEEP_DAYS = 30;
 const MAX_INCIDENTS = 1000;
 // Сбой открывается после стольких неудачных проверок подряд: одиночная ошибка — не сбой.
 export const FAILS_TO_OPEN = 2;
+// Сколько последних проверок хранить целиком (кружки в таблице).
+export const RECENT = 10;
 
 export function emptyHistory() {
   return { v: 1, series: {}, incidents: [] };
@@ -25,6 +27,7 @@ export function record(h, { checker, group, host, t, ok, latencyMs }) {
   const b = (s.hours[hour] ??= [0, 0, 0]); // [удачных, всего, сумма задержек удачных]
   b[1] += 1;
   if (ok) { b[0] += 1; b[2] += latencyMs || 0; }
+  s.recent = [...(s.recent || []), [t, ok ? 1 : 0, ok ? latencyMs || 0 : 0]].slice(-RECENT);
 
   if (ok) {
     if (s.open) {
@@ -65,6 +68,31 @@ export function uptime(h, checker, group, host, sec, now = Date.now() / 1000) {
     ok += o; total += t; lat += l;
   }
   return total ? { ratio: ok / total, checks: total, avgLatencyMs: ok ? Math.round(lat / ok) : null } : null;
+}
+
+// Последние проверки: [{ t, ok, latencyMs }], старые первыми.
+export function recent(h, checker, group, host) {
+  const s = h.series[seriesKey(checker, group, host)];
+  return (s?.recent || []).map(([t, ok, latencyMs]) => ({ t, ok: !!ok, latencyMs }));
+}
+
+// По часам за последние `count` часов, старые первыми: { t, ok, total, avgLatencyMs } или { t, total: 0 }.
+export function hourly(h, checker, group, host, count = 24, now = Date.now() / 1000) {
+  const s = h.series[seriesKey(checker, group, host)];
+  const cur = Math.floor(now / HOUR) * HOUR;
+  const out = [];
+  for (let i = count - 1; i >= 0; i--) {
+    const t = cur - i * HOUR;
+    const b = s?.hours[t];
+    out.push(b ? { t, ok: b[0], total: b[1], avgLatencyMs: b[0] ? Math.round(b[2] / b[0]) : null } : { t, ok: 0, total: 0, avgLatencyMs: null });
+  }
+  return out;
+}
+
+// С какого времени идёт текущий сбой (null — сбоя нет).
+export function openSince(h, checker, group, host) {
+  const s = h.series[seriesKey(checker, group, host)];
+  return s?.open ? s.failSince : null;
 }
 
 // Убирает старое. Возвращает true, если что-то удалено.

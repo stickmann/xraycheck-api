@@ -49,3 +49,19 @@ test('ссылка на подписку: проверка и маскировк
   assert.equal(maskUrl('https://sub.example.com/abcd1234efgh'), 'https://sub.example.com/abcd…efgh');
   assert.equal(maskUrl('https://sub.example.com/p/short'), 'https://sub.example.com/p/…');
 });
+
+test('история: последние 10 проверок, по часам, текущий сбой', async () => {
+  const { recent, hourly, openSince } = await import('../history.js');
+  const h = emptyHistory();
+  const t0 = 3600 * 1000;
+  for (let i = 0; i < 12; i++) record(h, { ...base, t: t0 + i * 60, ok: i < 10, latencyMs: 100 + i });
+  const r = recent(h, 'status', 'G', 'h');
+  assert.equal(r.length, 10);
+  assert.deepEqual(r[0], { t: t0 + 120, ok: true, latencyMs: 102 });
+  assert.deepEqual(r[9], { t: t0 + 660, ok: false, latencyMs: 0 });
+  assert.equal(openSince(h, 'status', 'G', 'h'), t0 + 600);
+  const hrs = hourly(h, 'status', 'G', 'h', 24, t0 + 700);
+  assert.equal(hrs.length, 24);
+  assert.deepEqual(hrs[23], { t: t0, ok: 10, total: 12, avgLatencyMs: 105 });
+  assert.equal(hrs[0].total, 0);
+});

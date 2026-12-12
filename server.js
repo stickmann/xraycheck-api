@@ -160,6 +160,8 @@ export function maskUrl(s) {
 // Настройки чекеров по умолчанию (совпадают с docker-compose.yml).
 // Проверка скачиванием: чекер качает DOWNLOAD_BYTES, таймаут считается из минимальной скорости.
 export const DOWNLOAD_BYTES = 1000000;
+// Медленно (жёлтый): ответ дольше секунды. Для скачивания чекер отдаёт время до первого байта.
+export const SLOW_MS = 1000;
 export const CHECKER_DEFAULTS = {
   status: { enabled: true, interval: 120, timeout: 15, url: 'http://cp.cloudflare.com/generate_204' },
   download: { enabled: true, interval: 1800, minSpeed: 0.5 },
@@ -476,6 +478,8 @@ export async function buildState() {
         tag: m.tag,
         checked: selected && kept.has(m.host),
         results: withPrevious(`${g.key}\n${m.host}`, res.get(`${g.key}\n${m.host}`) || {}),
+        recent: Object.fromEntries(config.checkers.filter((c) => checkerSettings(c.id).enabled)
+          .map((c) => [c.id, hist.recent(state.history, c.id, g.key, m.host)])),
       })),
     };
   });
@@ -500,6 +504,7 @@ export async function buildState() {
     }),
     limits: LIMITS,
     downloadBytes: DOWNLOAD_BYTES,
+    slowMs: SLOW_MS,
     settings: { autoAddNew: state.settings.autoAddNew },
     subscription: { ...state.subscription, url: maskUrl(state.settings.subscriptionUrl) },
     writtenCount: state.writtenCount,
@@ -510,37 +515,30 @@ export async function buildState() {
 
 // ---------- история ----------
 
-function buildHistory() {
+// Подробности для раскрытых строк: доля удачных проверок, по часам за сутки, текущий сбой, сбои за 7 дней.
+function buildDetails() {
   const now = Date.now() / 1000;
   const groupSel = new Set(state.settings.groups.selected);
   const bridgeSel = new Set(state.settings.bridges.selected);
   const checkers = config.checkers.filter((c) => checkerSettings(c.id).enabled);
+  const since = now - 7 * 86400;
   const groups = state.groups.filter((g) => groupSel.has(g.key)).map((g) => ({
     key: g.key,
-    standalone: g.members.length < 2,
     members: keptMembers(g, bridgeSel).map((m) => ({
       host: m.host,
-      uptime: Object.fromEntries(checkers.map((c) => [c.id, {
+      checks: Object.fromEntries(checkers.map((c) => [c.id, {
         day: hist.uptime(state.history, c.id, g.key, m.host, 86400, now),
         week: hist.uptime(state.history, c.id, g.key, m.host, 7 * 86400, now),
+        hours: hist.hourly(state.history, c.id, g.key, m.host, 24, now),
+        openSince: hist.openSince(state.history, c.id, g.key, m.host),
       }])),
     })),
+    incidents: state.history.incidents
+      .filter((x) => x.group === g.key && (x.end === null || x.end > since) && checkers.some((c) => c.id === x.checker))
+      .slice(-50)
+      .reverse(),
   }));
-  const since = now - 7 * 86400;
-  const incidents = state.history.incidents
-    .filter((x) => x.end === null || x.end > since)
-    .filter((x) => checkers.some((c) => c.id === x.checker))
-    .slice(-300)
-    .reverse();
-  return {
-    checkers: checkers.map((c) => ({ id: c.id, label: c.label })),
-    bridges: state.bridges.filter((h) => bridgeSel.has(h)).map((h) => ({ host: h, label: config.bridgeNames.get(h) || h, self: state.self.has(h) })),
-    groups,
-    incidents,
-    keepDays: hist.KEEP_DAYS,
-    failsToOpen: hist.FAILS_TO_OPEN,
-    now: Date.now(),
-  };
+  return { groups, failsToOpen: hist.FAILS_TO_OPEN, now: Date.now() };
 }
 
 async function loadHistory() {
@@ -691,7 +689,7 @@ export const server = http.createServer(async (req, res) => {
       await writeCheckerEnvFiles();
       return send(res, 200, await buildState());
     }
-    if (req.method === 'GET' && url.pathname === '/api/history') return send(res, 200, buildHistory());
+    if (req.method === 'GET' && url.pathname === '/api/details') return send(res, 200, buildDetails());
     if (req.method === 'POST' && url.pathname === '/api/subscription') {
       // новую ссылку сначала проверяем: сохраняем, только если по ней пришла рабочая JSON-подписка
       const v = validateSubscriptionUrl((await readJson(req)).url);
