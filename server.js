@@ -123,7 +123,9 @@ const state = {
   warning: '',
 };
 
-const emptySettings = () => ({ groups: { selected: [], known: [] }, bridges: { selected: [], known: [] }, autoAddNew: true });
+const emptySettings = () => ({ groups: { selected: [], known: [] }, bridges: { selected: [], known: [] }, autoAddNew: true, intervals: {} });
+export const MIN_INTERVAL = 60;
+export const MAX_INTERVAL = 86400;
 const file = (n) => path.join(config.dataDir, n);
 
 async function writeAtomic(name, data) {
@@ -141,11 +143,33 @@ async function loadSettings() {
       groups: { selected: list(s.groups.selected), known: list(s.groups.known) },
       bridges: { selected: list(s.bridges.selected), known: list(s.bridges.known) },
       autoAddNew: s.autoAddNew !== false,
+      intervals: validIntervals(s.intervals),
     };
     return true;
   } catch {
     state.settings = emptySettings();
     return false;
+  }
+}
+
+// интервал проверок по id чекера; всё лишнее и вне диапазона отбрасываем
+export function validIntervals(x) {
+  const out = {};
+  if (!x || typeof x !== 'object') return out;
+  for (const c of config.checkers) {
+    const v = Number(x[c.id]);
+    if (Number.isInteger(v) && v >= MIN_INTERVAL && v <= MAX_INTERVAL) out[c.id] = v;
+  }
+  return out;
+}
+
+// Файлы для обёртки чекеров (runner/run-checker.sh): она перезапустит чекер с новым интервалом.
+async function writeIntervalFiles() {
+  for (const [id, v] of Object.entries(state.settings.intervals)) {
+    const name = `checker-${id}.env`;
+    const text = `PROXY_CHECK_INTERVAL=${v}\n`;
+    const old = await fs.readFile(file(name), 'utf8').catch(() => '');
+    if (old !== text) await writeAtomic(name, text);
   }
 }
 
@@ -271,15 +295,13 @@ async function checkerGet(c, p) {
   return j.data;
 }
 
-const checkerConfigCache = new Map();
 async function readChecker(c) {
   try {
-    const proxies = await checkerGet(c, '/api/v1/proxies');
-    let cfg = checkerConfigCache.get(c.id);
-    if (!cfg) {
-      cfg = await checkerGet(c, '/api/v1/config').catch(() => null);
-      if (cfg) checkerConfigCache.set(c.id, cfg);
-    }
+    // интервал читаем каждый раз: после смены в настройках чекер перезапускается
+    const [proxies, cfg] = await Promise.all([
+      checkerGet(c, '/api/v1/proxies'),
+      checkerGet(c, '/api/v1/config').catch(() => null),
+    ]);
     return { ok: true, proxies: proxies || [], config: cfg };
   } catch (e) {
     return { ok: false, error: e.message, proxies: [] };
@@ -333,7 +355,9 @@ export async function buildState() {
     checkers: config.checkers.map((c, i) => ({
       id: c.id, label: c.label, ok: results[i].ok, error: results[i].error || '',
       interval: results[i].config?.checkInterval || null,
+      configured: state.settings.intervals[c.id] || null,
     })),
+    limits: { minInterval: MIN_INTERVAL, maxInterval: MAX_INTERVAL },
     settings: { autoAddNew: state.settings.autoAddNew },
     subscription: state.subscription,
     writtenCount: state.writtenCount,
@@ -422,11 +446,21 @@ export const server = http.createServer(async (req, res) => {
       const bridgeSel = new Set(body.bridges);
       const checkedAny = state.groups.some((g) => groupSel.has(g.key) && keptMembers(g, bridgeSel).length);
       if (!checkedAny) return send(res, 400, { error: 'Выберите хотя бы одно подключение и мост, иначе проверять нечего' });
+      // всё проверяем до того, как что-то менять
+      let iv = null;
+      if (body.intervals !== undefined) {
+        iv = validIntervals(body.intervals);
+        if (Object.keys(iv).length !== Object.keys(body.intervals || {}).length) {
+          return send(res, 400, { error: `Интервал проверок — от ${MIN_INTERVAL / 60} мин до ${MAX_INTERVAL / 3600} ч` });
+        }
+      }
       applySelection('groups', body.groups, new Set(state.groups.map((g) => g.key)));
       applySelection('bridges', body.bridges, new Set(state.bridges));
       if (typeof body.autoAddNew === 'boolean') state.settings.autoAddNew = body.autoAddNew;
+      if (iv) state.settings.intervals = { ...state.settings.intervals, ...iv };
       await saveSettings();
       await writeCheckerFile();
+      await writeIntervalFiles();
       return send(res, 200, await buildState());
     }
     if (req.method === 'POST' && url.pathname === '/api/refresh') {
@@ -446,6 +480,7 @@ export async function start() {
   if (!config.webPass) console.warn('WEB_PASSWORD не задан: панель открыта без пароля');
   await fs.mkdir(config.dataDir, { recursive: true });
   const hadSettings = await loadSettings();
+  await writeIntervalFiles();
   await refreshSubscription();
   if (!hadSettings) console.log('Первый запуск: выбраны все подключения и мосты');
   console.log(`Подключений: ${state.groups.length}, мостов: ${state.bridges.length}, отдано чекерам: ${state.writtenCount}`);

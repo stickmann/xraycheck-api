@@ -7,6 +7,22 @@ let data = null;
 let draftGroups = null; // несохранённые настройки
 let draftBridges = null;
 let draftAuto = null;
+let draftIntervals = null; // { checkerId: секунды }
+
+const PRESETS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 43200, 86400];
+// сколько чекер скачивает за одну проверку узла: порог PROXY_DOWNLOAD_MIN_SIZE (512 КБ) плюс заголовки и TLS
+const DOWNLOAD_BYTES = 560 * 1024;
+const STATUS_BYTES = 8 * 1024;
+
+function human(sec) {
+  if (sec % 3600 === 0) return `${sec / 3600} ч`;
+  if (sec % 60 === 0) return `${sec / 60} мин`;
+  return `${sec} с`;
+}
+function gb(bytes) {
+  const v = bytes / 1024 ** 3;
+  return v >= 10 ? `${Math.round(v)} ГБ` : v >= 0.1 ? `${v.toFixed(1).replace('.', ',')} ГБ` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} МБ`;
+}
 
 function ago(ms) {
   if (!ms) return '—';
@@ -16,7 +32,7 @@ function ago(ms) {
   if (s < 86400) return `${Math.round(s / 3600)} ч назад`;
   return new Date(ms).toLocaleString('ru-RU');
 }
-const every = (sec) => (!sec ? '' : sec >= 60 ? `каждые ${Math.round(sec / 60)} мин` : `каждые ${sec} с`);
+const every = (sec) => (!sec ? '' : { 60: 'каждую минуту', 3600: 'каждый час', 86400: 'раз в сутки' }[sec] || `каждые ${human(sec)}`);
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} : {
@@ -136,11 +152,27 @@ function renderSettings() {
       <span class="host">${g.standalone ? esc(g.members[0].host) : `мостов: ${g.members.length}`}</span>
     </label></li>`).join('') || '<li class="muted">В подписке нет подключений</li>';
   $('#auto-add').checked = draftAuto ?? data.settings.autoAddNew;
-  $('#save').disabled = draftGroups === null && draftBridges === null && draftAuto === null;
+  renderIntervals();
+  $('#save').disabled = draftGroups === null && draftBridges === null && draftAuto === null && draftIntervals === null;
 
   const s = data.subscription;
   $('#sub-info').textContent = `Подключений: ${data.groups.length}, мостов: ${data.bridges.length}. `
     + `Чекеры проверяют узлов: ${data.writtenCount}. Последняя успешная загрузка: ${ago(s.lastSuccess)}.`;
+}
+
+function renderIntervals() {
+  const nodes = data.writtenCount;
+  $('#interval-list').innerHTML = data.checkers.map((c) => {
+    const cur = draftIntervals?.[c.id] ?? c.configured ?? c.interval;
+    const opts = [...new Set([...PRESETS, cur].filter(Boolean))].sort((a, b) => a - b)
+      .map((v) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${every(v)}</option>`).join('');
+    const perCheck = c.id === 'download' ? DOWNLOAD_BYTES : STATUS_BYTES;
+    const day = cur ? nodes * perCheck * (86400 / cur) : 0;
+    const pending = c.configured && c.interval && c.configured !== c.interval ? ' · применяется…' : '';
+    return `<div class="interval-row"><span class="what">${esc(c.label)}</span>
+      <select data-checker="${esc(c.id)}">${cur ? '' : '<option value="">—</option>'}${opts}</select>
+      <span class="muted">${cur ? `≈ ${gb(day)} в сутки, ${gb(day * 30)} в месяц (${nodes} узлов)` : 'чекер не отвечает'}${pending}</span></div>`;
+  }).join('') || '<p class="muted">Чекеры не настроены</p>';
 }
 
 function render() {
@@ -175,6 +207,13 @@ document.addEventListener('change', (e) => {
   renderSettings();
 });
 $('#auto-add').addEventListener('change', (e) => { draftAuto = e.target.checked; renderSettings(); });
+$('#interval-list').addEventListener('change', (e) => {
+  const id = e.target.dataset?.checker;
+  if (!id || !e.target.value) return;
+  draftIntervals = { ...(draftIntervals || {}), [id]: Number(e.target.value) };
+  $('#save-msg').textContent = '';
+  renderSettings();
+});
 $('#sel-all').addEventListener('click', () => { draftGroups = new Set(data.groups.map((g) => g.key)); renderSettings(); });
 $('#sel-none').addEventListener('click', () => { draftGroups = new Set(); renderSettings(); });
 
@@ -186,10 +225,14 @@ $('#save').addEventListener('click', async () => {
       groups: [...(draftGroups ?? selectedSet(data.groups, 'key'))],
       bridges: [...(draftBridges ?? selectedSet(data.bridges, 'host'))],
       autoAddNew: draftAuto ?? data.settings.autoAddNew,
+      ...(draftIntervals ? { intervals: draftIntervals } : {}),
     });
-    draftGroups = null; draftBridges = null; draftAuto = null;
+    const intervalChanged = draftIntervals !== null;
+    draftGroups = null; draftBridges = null; draftAuto = null; draftIntervals = null;
     render();
-    msg.textContent = 'Сохранено. Чекеры подхватят изменения в течение 30 секунд и сразу проверят узлы.';
+    msg.textContent = intervalChanged
+      ? 'Сохранено. Чекер с новой частотой перезапустится в течение 10 секунд и сразу проверит узлы; до первой проверки в таблице будет «ожидает проверки».'
+      : 'Сохранено. Чекеры подхватят изменения в течение 30 секунд и сразу проверят узлы.';
   } catch (e) {
     msg.textContent = e.message;
     $('#save').disabled = false;

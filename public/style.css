@@ -71,3 +71,9 @@ td.span { color: var(--muted); }
 td.off { color: #3d4450; }
 .legend { margin-top: 10px; }
 tr.degraded td.name { color: #f3d27a; }
+.interval-list { display: grid; gap: 10px; }
+.interval-row { display: grid; grid-template-columns: 160px 170px 1fr; align-items: center; gap: 12px; }
+.interval-row .what { font-weight: 500; }
+select { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
+.save-bar { margin: 0 0 16px; }
+@media (max-width: 600px) { .interval-row { grid-template-columns: 1fr 1fr; } .interval-row .muted { grid-column: 1 / -1; } }

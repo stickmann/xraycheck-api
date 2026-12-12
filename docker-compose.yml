@@ -15,8 +15,11 @@ x-checker: &checker
   mem_limit: 192m
   cpus: 0.5
   logging: *logging
+  # обёртка перезапускает чекер, когда на сайте меняют частоту проверок
+  entrypoint: ["/bin/sh", "/runner/run-checker.sh"]
   volumes:
     - data:/data:ro
+    - ./runner:/runner:ro
   depends_on:
     web:
       condition: service_healthy
@@ -60,8 +63,9 @@ services:
     container_name: xraycheck-status
     environment:
       <<: *checker-env
+      CHECKER_ID: status
       PROXY_CHECK_METHOD: status
-      PROXY_CHECK_INTERVAL: "120"
+      PROXY_CHECK_INTERVAL: "120"           # по умолчанию; меняется на сайте
       PROXY_TIMEOUT: "15"
 
   checker-download:
@@ -69,8 +73,9 @@ services:
     container_name: xraycheck-download
     environment:
       <<: *checker-env
+      CHECKER_ID: download
       PROXY_CHECK_METHOD: download
-      PROXY_CHECK_INTERVAL: "1800"
+      PROXY_CHECK_INTERVAL: "1800"          # по умолчанию; меняется на сайте
       PROXY_DOWNLOAD_URL: https://proof.ovh.net/files/1Mb.dat
       PROXY_DOWNLOAD_MIN_SIZE: "524288"
       PROXY_DOWNLOAD_TIMEOUT: "30"
