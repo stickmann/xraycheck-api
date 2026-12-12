@@ -38,6 +38,7 @@ export function record(h, { checker, group, host, t, ok, latencyMs }) {
     s.fails = 0;
     s.failSince = 0;
   } else {
+    s.lastFail = t;
     if (!s.fails) s.failSince = t;
     s.fails += 1;
     if (!s.open && s.fails >= FAILS_TO_OPEN) {
@@ -87,6 +88,11 @@ export function hourly(h, checker, group, host, count = 24, now = Date.now() / 1
     out.push(b ? { t, ok: b[0], total: b[1], avgLatencyMs: b[0] ? Math.round(b[2] / b[0]) : null } : { t, ok: 0, total: 0, avgLatencyMs: null });
   }
   return out;
+}
+
+// Время последней неудачной проверки (null — не было).
+export function lastFail(h, checker, group, host) {
+  return h.series[seriesKey(checker, group, host)]?.lastFail || null;
 }
 
 // С какого времени идёт текущий сбой (null — сбоя нет).

@@ -531,6 +531,7 @@ function buildDetails() {
         week: hist.uptime(state.history, c.id, g.key, m.host, 7 * 86400, now),
         hours: hist.hourly(state.history, c.id, g.key, m.host, 24, now),
         openSince: hist.openSince(state.history, c.id, g.key, m.host),
+        lastFail: hist.lastFail(state.history, c.id, g.key, m.host),
       }])),
     })),
     incidents: state.history.incidents

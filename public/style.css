@@ -134,3 +134,7 @@ tr.detail td { background: #1b2027; padding: 4px 18px 20px; white-space: normal;
 .dload { padding: 8px 0; }
 @media (max-width: 700px) { .dinc li { grid-template-columns: 1fr auto; } .dinc .when { grid-column: 1 / -1; } }
 .dinc li.muted { display: block; }
+.bars b.stack { display: flex; flex-direction: column; overflow: hidden; background: none; }
+.bars b.stack span { display: block; min-height: 3px; }
+.bars b.stack .ok { background: #2fbf7199; } .bars b.stack .warn { background: var(--warn); } .bars b.stack .bad { background: var(--bad); }
+.dnote { font-size: 11px; color: var(--bad); margin-top: 3px; }

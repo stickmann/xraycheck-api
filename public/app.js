@@ -190,12 +190,22 @@ function bars(hours) {
     const span = `${tm(h.t)}–${tm(h.t + 3600)}`;
     if (!h.total) return `<b class="none" title="${span} · проверок не было"></b>`;
     const fails = h.total - h.ok;
-    const cls = fails ? 'bad' : level(true, h.avgLatencyMs);
-    // сбои — высота по доле ошибок (не ниже 40 %), иначе — по задержке
-    const height = fails ? Math.max(40, (fails / h.total) * 100) : Math.max(15, Math.min(100, (h.avgLatencyMs / (data.slowMs * 1.5)) * 100));
     const title = `${span} · проверок: ${h.total}${fails ? `, ошибок: ${fails}` : ''}${h.avgLatencyMs !== null ? ` · ≈ ${h.avgLatencyMs} мс` : ''}`;
-    return `<b class="${cls}" style="height:${Math.round(height)}%" title="${title}"></b>`;
+    if (fails === h.total) return `<b class="bad" style="height:100%" title="${title}"></b>`;
+    // высота — средняя задержка; красная часть снизу — доля ошибок в этом часе
+    const height = Math.max(fails ? 40 : 15, Math.min(100, (h.avgLatencyMs / (data.slowMs * 1.5)) * 100));
+    const okCls = level(true, h.avgLatencyMs);
+    const inner = fails ? `<span class="${okCls}" style="flex:${h.ok}"></span><span class="bad" style="flex:${fails}"></span>` : `<span class="${okCls}" style="flex:1"></span>`;
+    return `<b class="stack" style="height:${Math.round(height)}%" title="${title}">${inner}</b>`;
   }).join('')}</div>`;
+}
+
+// одиночные ошибки за сутки: снижают процент, но сбоем не считаются
+function failNote(x) {
+  const fails = x.day ? Math.round(x.day.checks * (1 - x.day.ratio)) : 0;
+  if (!fails) return '';
+  const last = x.lastFail ? ` · последняя ${when(x.lastFail)}` : '';
+  return `<div class="dnote">ошибок за сутки: ${fails}${last}</div>`;
 }
 
 function detailBlock(g) {
@@ -214,7 +224,7 @@ function detailBlock(g) {
       const lat = x.day?.avgLatencyMs;
       return `<div class="drow"><span class="dl">${esc(c.label)}</span>
         <span><span class="up ${dp !== null && dp < 95 ? 'u-bad' : dp !== null && dp < 99 ? 'u-mid' : ''}">${pctText(dp)}</span> <span class="muted">сутки</span> · ${pctText(wp)} <span class="muted">неделя</span></span>
-        <span class="muted r">${lat ? `≈ ${lat} мс` : ''}</span></div>${bars(x.hours)}`;
+        <span class="muted r">${lat ? `≈ ${lat} мс` : ''}</span></div>${bars(x.hours)}${failNote(x)}`;
     }).join('');
     return `<div class="dcard${down ? ' dbad' : ''}"><div class="dh">${title}${down ? `<span class="pill">не работает ${duration(now - since)}</span>` : ''}</div>
       ${lines}<div class="axis"><span>сутки назад</span><span>сейчас</span></div></div>`;
@@ -236,7 +246,7 @@ function detailBlock(g) {
       <span>${g.standalone ? '' : `через <b>${esc(bridgeLabel(it.host))}</b>`}</span>
       <span class="muted">${esc(it.checkers.map(labelOf).join(', '))}</span>
       <span class="dur${it.end === null ? ' t-bad' : ''}">${it.end === null ? `идёт ${duration(now - it.start)}` : duration(it.end - it.start)}</span></li>`).join('')
-    || `<li class="muted">Сбоев не было. Сбой — ${details.failsToOpen} и больше неудачных проверок подряд.</li>`;
+    || `<li class="muted">Сбоев не было. Сбой — ${details.failsToOpen} и больше неудачных проверок подряд; одиночные ошибки видны в карточках выше.</li>`;
 
   return `<div class="dgrid">${cards || '<div class="muted">Нет проверяемых узлов</div>'}</div>
     <div class="dsub">Сбои за 7 дней</div><ul class="dinc">${inc}</ul>`;
