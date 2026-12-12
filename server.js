@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import dns from 'node:dns/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import * as hist from './history.js';
 
 const env = process.env;
 const CHECKER_LABELS = { status: 'Доступность', download: 'Скачивание', ip: 'Смена IP' };
@@ -121,11 +122,84 @@ const state = {
   expected: new Map(),      // имя в чекере → { group, host }
   writtenCount: 0,
   warning: '',
+  lastKnown: new Map(),     // последний результат по (чекер, подключение, мост)
+  history: hist.emptyHistory(),
+  historyDirty: false,
 };
 
-const emptySettings = () => ({ groups: { selected: [], known: [] }, bridges: { selected: [], known: [] }, autoAddNew: true, intervals: {} });
-export const MIN_INTERVAL = 60;
-export const MAX_INTERVAL = 86400;
+const emptySettings = () => ({ groups: { selected: [], known: [] }, bridges: { selected: [], known: [] }, autoAddNew: true, checkers: {} });
+
+// Настройки чекеров по умолчанию (совпадают с docker-compose.yml).
+// Проверка скачиванием: чекер качает DOWNLOAD_BYTES, таймаут считается из минимальной скорости.
+export const DOWNLOAD_BYTES = 1000000;
+export const CHECKER_DEFAULTS = {
+  status: { enabled: true, interval: 120, timeout: 15, url: 'http://cp.cloudflare.com/generate_204' },
+  download: { enabled: true, interval: 1800, minSpeed: 0.5 },
+};
+export const LIMITS = {
+  interval: [60, 86400],
+  timeout: [3, 60],
+  minSpeed: [0.1, 100],
+};
+
+export function checkerSettings(id) {
+  return { enabled: true, interval: 300, timeout: 15, ...CHECKER_DEFAULTS[id], ...state.settings.checkers[id] };
+}
+
+// сколько секунд дать на скачивание DOWNLOAD_BYTES при скорости minSpeed Мбит/с (+3 с на соединение)
+export const downloadTimeout = (minSpeed) => Math.ceil((DOWNLOAD_BYTES * 8) / (minSpeed * 1e6)) + 3;
+
+// Проверяет изменения настроек чекеров; возвращает { value } или { error }.
+export function validateCheckers(patch) {
+  if (patch === undefined) return { value: null };
+  if (!patch || typeof patch !== 'object') return { error: 'checkers должен быть объектом' };
+  const out = {};
+  const inRange = (v, [a, b]) => typeof v === 'number' && Number.isFinite(v) && v >= a && v <= b;
+  for (const [id, p] of Object.entries(patch)) {
+    if (!config.checkers.some((c) => c.id === id)) return { error: `нет чекера ${id}` };
+    if (!p || typeof p !== 'object') return { error: `настройки ${id} должны быть объектом` };
+    const o = {};
+    if ('enabled' in p) {
+      if (typeof p.enabled !== 'boolean') return { error: 'enabled — да или нет' };
+      o.enabled = p.enabled;
+    }
+    if ('interval' in p) {
+      if (!Number.isInteger(p.interval) || !inRange(p.interval, LIMITS.interval)) return { error: 'Частота проверок — от 1 минуты до суток' };
+      o.interval = p.interval;
+    }
+    if ('timeout' in p) {
+      if (!Number.isInteger(p.timeout) || !inRange(p.timeout, LIMITS.timeout)) return { error: 'Таймаут — от 3 до 60 секунд' };
+      o.timeout = p.timeout;
+    }
+    if ('minSpeed' in p) {
+      if (!inRange(p.minSpeed, LIMITS.minSpeed)) return { error: 'Минимальная скорость — от 0,1 до 100 Мбит/с' };
+      o.minSpeed = p.minSpeed;
+    }
+    if ('url' in p) {
+      let u;
+      try { u = new URL(p.url); } catch { return { error: 'Адрес для проверки — неверная ссылка' }; }
+      if (!/^https?:$/.test(u.protocol) || p.url.length > 300 || /\s/.test(p.url)) return { error: 'Адрес для проверки должен начинаться с http:// или https://' };
+      o.url = p.url;
+    }
+    out[id] = o;
+  }
+  return { value: out };
+}
+
+// Строки для обёртки чекера (runner/run-checker.sh).
+function checkerEnv(id) {
+  const c = checkerSettings(id);
+  const lines = [`ENABLED=${c.enabled ? 1 : 0}`, `PROXY_CHECK_INTERVAL=${c.interval}`];
+  if (id === 'download') {
+    const t = downloadTimeout(c.minSpeed);
+    lines.push(`PROXY_DOWNLOAD_MIN_SIZE=${DOWNLOAD_BYTES}`, `PROXY_DOWNLOAD_TIMEOUT=${t}`, `PROXY_TIMEOUT=${t}`);
+  } else {
+    lines.push(`PROXY_TIMEOUT=${c.timeout}`);
+    if (c.url) lines.push(`PROXY_STATUS_CHECK_URL=${c.url}`);
+  }
+  if (c.runAt) lines.push(`RUN=${c.runAt}`);
+  return lines.join('\n') + '\n';
+}
 const file = (n) => path.join(config.dataDir, n);
 
 async function writeAtomic(name, data) {
@@ -143,7 +217,7 @@ async function loadSettings() {
       groups: { selected: list(s.groups.selected), known: list(s.groups.known) },
       bridges: { selected: list(s.bridges.selected), known: list(s.bridges.known) },
       autoAddNew: s.autoAddNew !== false,
-      intervals: validIntervals(s.intervals),
+      checkers: loadCheckerSettings(s),
     };
     return true;
   } catch {
@@ -152,22 +226,23 @@ async function loadSettings() {
   }
 }
 
-// интервал проверок по id чекера; всё лишнее и вне диапазона отбрасываем
-export function validIntervals(x) {
-  const out = {};
-  if (!x || typeof x !== 'object') return out;
-  for (const c of config.checkers) {
-    const v = Number(x[c.id]);
-    if (Number.isInteger(v) && v >= MIN_INTERVAL && v <= MAX_INTERVAL) out[c.id] = v;
-  }
+function loadCheckerSettings(s) {
+  const raw = { ...(s.checkers || {}) };
+  // прошлая версия хранила только интервалы
+  for (const [id, v] of Object.entries(s.intervals || {})) raw[id] = { interval: v, ...raw[id] };
+  const runAt = Object.fromEntries(Object.entries(raw).map(([id, v]) => [id, v?.runAt]));
+  for (const v of Object.values(raw)) if (v) delete v.runAt;
+  const { value } = validateCheckers(Object.fromEntries(Object.entries(raw).filter(([id]) => config.checkers.some((c) => c.id === id))));
+  const out = value || {};
+  for (const [id, t] of Object.entries(runAt)) if (out[id] && Number.isInteger(t)) out[id].runAt = t;
   return out;
 }
 
-// Файлы для обёртки чекеров (runner/run-checker.sh): она перезапустит чекер с новым интервалом.
-async function writeIntervalFiles() {
-  for (const [id, v] of Object.entries(state.settings.intervals)) {
-    const name = `checker-${id}.env`;
-    const text = `PROXY_CHECK_INTERVAL=${v}\n`;
+// Файлы для обёртки чекеров: при изменении она перезапускает чекер с новыми настройками.
+async function writeCheckerEnvFiles() {
+  for (const c of config.checkers) {
+    const name = `checker-${c.id}.env`;
+    const text = checkerEnv(c.id);
     const old = await fs.readFile(file(name), 'utf8').catch(() => '');
     if (old !== text) await writeAtomic(name, text);
   }
@@ -296,6 +371,7 @@ async function checkerGet(c, p) {
 }
 
 async function readChecker(c) {
+  if (!checkerSettings(c.id).enabled) return { ok: false, disabled: true, proxies: [] };
   try {
     // интервал читаем каждый раз: после смены в настройках чекер перезапускается
     const [proxies, cfg] = await Promise.all([
@@ -308,23 +384,53 @@ async function readChecker(c) {
   }
 }
 
+// Сопоставляет результаты чекеров с (подключение, мост) и пишет их в историю.
+function matchResults(results) {
+  const trimmed = new Map([...state.expected].map(([n, v]) => [n.trim(), v]));
+  const res = new Map();
+  results.forEach((r, i) => {
+    const checker = config.checkers[i].id;
+    for (const p of r.proxies) {
+      const where = state.expected.get(p.name) || trimmed.get((p.name || '').trim());
+      if (!where) continue;
+      const k = `${where.group}\n${where.host}`;
+      const v = { online: !!p.online, latencyMs: p.latencyMs || 0, lastCheck: p.lastCheck || 0 };
+      if (v.lastCheck) {
+        state.lastKnown.set(`${checker}\n${k}`, v);
+        if (hist.record(state.history, { checker, group: where.group, host: where.host, t: v.lastCheck, ok: v.online, latencyMs: v.latencyMs })) {
+          state.historyDirty = true;
+        }
+      }
+      if (!res.has(k)) res.set(k, {});
+      res.get(k)[checker] = v;
+    }
+  });
+  return res;
+}
+
+// Опрос чекеров в фоне, чтобы история копилась, даже когда сайт никто не открывает.
+export async function pollCheckers() {
+  matchResults(await Promise.all(config.checkers.map(readChecker)));
+}
+
 export async function buildState() {
   const results = await Promise.all(config.checkers.map(readChecker));
   const groupSel = new Set(state.settings.groups.selected);
   const bridgeSel = new Set(state.settings.bridges.selected);
 
-  // результат по (группа, мост, чекер)
-  const trimmed = new Map([...state.expected].map(([n, v]) => [n.trim(), v]));
-  const res = new Map();
-  results.forEach((r, i) => {
-    for (const p of r.proxies) {
-      const where = state.expected.get(p.name) || trimmed.get((p.name || '').trim());
-      if (!where) continue;
-      const k = `${where.group}\n${where.host}`;
-      if (!res.has(k)) res.set(k, {});
-      res.get(k)[config.checkers[i].id] = { online: !!p.online, latencyMs: p.latencyMs || 0, lastCheck: p.lastCheck || 0 };
+  const res = matchResults(results);
+  // после перезапуска чекера результатов нет, пока не пройдёт первая проверка:
+  // показываем прошлый результат с пометкой «проверяется»
+  const withPrevious = (k, r) => {
+    const out = { ...r };
+    for (const c of config.checkers) {
+      if (!checkerSettings(c.id).enabled) { delete out[c.id]; continue; }
+      if (out[c.id]?.lastCheck) continue;
+      const prev = state.lastKnown.get(`${c.id}\n${k}`);
+      if (prev) out[c.id] = { ...prev, pending: true };
     }
-  });
+    return out;
+  };
 
   const groups = state.groups.map((g) => {
     const selected = groupSel.has(g.key);
@@ -339,7 +445,7 @@ export async function buildState() {
         port: m.port,
         tag: m.tag,
         checked: selected && kept.has(m.host),
-        results: res.get(`${g.key}\n${m.host}`) || {},
+        results: withPrevious(`${g.key}\n${m.host}`, res.get(`${g.key}\n${m.host}`) || {}),
       })),
     };
   });
@@ -352,18 +458,70 @@ export async function buildState() {
       self: state.self.has(h),
       selected: bridgeSel.has(h),
     })),
-    checkers: config.checkers.map((c, i) => ({
-      id: c.id, label: c.label, ok: results[i].ok, error: results[i].error || '',
-      interval: results[i].config?.checkInterval || null,
-      configured: state.settings.intervals[c.id] || null,
-    })),
-    limits: { minInterval: MIN_INTERVAL, maxInterval: MAX_INTERVAL },
+    checkers: config.checkers.map((c, i) => {
+      const cs = checkerSettings(c.id);
+      return {
+        id: c.id, label: c.label, ok: results[i].ok, error: results[i].error || '',
+        interval: results[i].config?.checkInterval || null,
+        settings: { enabled: cs.enabled, interval: cs.interval, timeout: cs.timeout, url: cs.url, minSpeed: cs.minSpeed },
+        downloadTimeout: c.id === 'download' ? downloadTimeout(cs.minSpeed) : undefined,
+        runAt: cs.runAt || null,
+      };
+    }),
+    limits: LIMITS,
+    downloadBytes: DOWNLOAD_BYTES,
     settings: { autoAddNew: state.settings.autoAddNew },
     subscription: state.subscription,
     writtenCount: state.writtenCount,
     warning: state.warning,
     now: Date.now(),
   };
+}
+
+// ---------- история ----------
+
+function buildHistory() {
+  const now = Date.now() / 1000;
+  const groupSel = new Set(state.settings.groups.selected);
+  const bridgeSel = new Set(state.settings.bridges.selected);
+  const checkers = config.checkers.filter((c) => checkerSettings(c.id).enabled);
+  const groups = state.groups.filter((g) => groupSel.has(g.key)).map((g) => ({
+    key: g.key,
+    standalone: g.members.length < 2,
+    members: keptMembers(g, bridgeSel).map((m) => ({
+      host: m.host,
+      uptime: Object.fromEntries(checkers.map((c) => [c.id, {
+        day: hist.uptime(state.history, c.id, g.key, m.host, 86400, now),
+        week: hist.uptime(state.history, c.id, g.key, m.host, 7 * 86400, now),
+      }])),
+    })),
+  }));
+  const since = now - 7 * 86400;
+  const incidents = state.history.incidents
+    .filter((x) => x.end === null || x.end > since)
+    .filter((x) => checkers.some((c) => c.id === x.checker))
+    .slice(-300)
+    .reverse();
+  return {
+    checkers: checkers.map((c) => ({ id: c.id, label: c.label })),
+    bridges: state.bridges.filter((h) => bridgeSel.has(h)).map((h) => ({ host: h, label: config.bridgeNames.get(h) || h, self: state.self.has(h) })),
+    groups,
+    incidents,
+    keepDays: hist.KEEP_DAYS,
+    failsToOpen: hist.FAILS_TO_OPEN,
+    now: Date.now(),
+  };
+}
+
+async function loadHistory() {
+  state.history = hist.parseHistory(await fs.readFile(file('history.json'), 'utf8').catch(() => ''));
+}
+
+async function saveHistory(force = false) {
+  if (!force && !state.historyDirty) return;
+  if (hist.prune(state.history)) state.historyDirty = true;
+  state.historyDirty = false;
+  await writeAtomic('history.json', JSON.stringify(state.history));
 }
 
 // ---------- HTTP ----------
@@ -438,8 +596,12 @@ export const server = http.createServer(async (req, res) => {
       return send(res, 200, body, type);
     }
     if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, await buildState());
+    // POST только с JSON: такой запрос чужой сайт не отправит без разрешения (CORS),
+    // даже если браузер помнит пароль от панели
+    if (req.method === 'POST' && req.headers['content-type']?.split(';')[0] !== 'application/json') {
+      return send(res, 415, { error: 'нужен JSON' });
+    }
     if (req.method === 'POST' && url.pathname === '/api/settings') {
-      if (req.headers['content-type']?.split(';')[0] !== 'application/json') return send(res, 415, { error: 'нужен JSON' });
       const body = await readJson(req);
       if (!Array.isArray(body.groups) || !Array.isArray(body.bridges)) return send(res, 400, { error: 'groups и bridges должны быть списками' });
       const groupSel = new Set(body.groups);
@@ -447,22 +609,40 @@ export const server = http.createServer(async (req, res) => {
       const checkedAny = state.groups.some((g) => groupSel.has(g.key) && keptMembers(g, bridgeSel).length);
       if (!checkedAny) return send(res, 400, { error: 'Выберите хотя бы одно подключение и мост, иначе проверять нечего' });
       // всё проверяем до того, как что-то менять
-      let iv = null;
-      if (body.intervals !== undefined) {
-        iv = validIntervals(body.intervals);
-        if (Object.keys(iv).length !== Object.keys(body.intervals || {}).length) {
-          return send(res, 400, { error: `Интервал проверок — от ${MIN_INTERVAL / 60} мин до ${MAX_INTERVAL / 3600} ч` });
-        }
+      const cv = validateCheckers(body.checkers);
+      if (cv.error) return send(res, 400, { error: cv.error });
+      if (cv.value) {
+        const after = Object.fromEntries(config.checkers.map((c) => [c.id, { ...checkerSettings(c.id), ...cv.value[c.id] }]));
+        if (!Object.values(after).some((c) => c.enabled)) return send(res, 400, { error: 'Включите хотя бы одну проверку' });
       }
       applySelection('groups', body.groups, new Set(state.groups.map((g) => g.key)));
       applySelection('bridges', body.bridges, new Set(state.bridges));
       if (typeof body.autoAddNew === 'boolean') state.settings.autoAddNew = body.autoAddNew;
-      if (iv) state.settings.intervals = { ...state.settings.intervals, ...iv };
+      if (cv.value) {
+        for (const [id, o] of Object.entries(cv.value)) state.settings.checkers[id] = { ...state.settings.checkers[id], ...o };
+      }
       await saveSettings();
       await writeCheckerFile();
-      await writeIntervalFiles();
+      await writeCheckerEnvFiles();
       return send(res, 200, await buildState());
     }
+    if (req.method === 'POST' && url.pathname === '/api/check') {
+      // «Проверить сейчас»: метка в файле настроек → обёртка перезапускает чекер → он сразу проверяет
+      const body = await readJson(req);
+      const ids = Array.isArray(body.checkers) ? body.checkers : config.checkers.map((c) => c.id);
+      const now = Date.now();
+      let n = 0;
+      for (const c of config.checkers) {
+        if (!ids.includes(c.id) || !checkerSettings(c.id).enabled) continue;
+        state.settings.checkers[c.id] = { ...state.settings.checkers[c.id], runAt: now };
+        n++;
+      }
+      if (!n) return send(res, 400, { error: 'Нет включённых проверок' });
+      await saveSettings();
+      await writeCheckerEnvFiles();
+      return send(res, 200, await buildState());
+    }
+    if (req.method === 'GET' && url.pathname === '/api/history') return send(res, 200, buildHistory());
     if (req.method === 'POST' && url.pathname === '/api/refresh') {
       await refreshSubscription();
       return send(res, 200, await buildState());
@@ -480,13 +660,22 @@ export async function start() {
   if (!config.webPass) console.warn('WEB_PASSWORD не задан: панель открыта без пароля');
   await fs.mkdir(config.dataDir, { recursive: true });
   const hadSettings = await loadSettings();
-  await writeIntervalFiles();
+  await writeCheckerEnvFiles();
+  await loadHistory();
   await refreshSubscription();
   if (!hadSettings) console.log('Первый запуск: выбраны все подключения и мосты');
   console.log(`Подключений: ${state.groups.length}, мостов: ${state.bridges.length}, отдано чекерам: ${state.writtenCount}`);
   if (state.self.size) console.log(`Самопроверка (этот же сервер): ${[...state.self].join(', ')}`);
   if (state.subscription.error) console.error(state.subscription.error);
   setInterval(() => refreshSubscription().catch(console.error), config.subscriptionRefresh * 1000).unref();
+  setInterval(() => pollCheckers().catch(console.error), 20000).unref();
+  setInterval(() => saveHistory().catch(console.error), 120000).unref();
+  // docker stop: сохранить историю и выйти
+  for (const sig of ['SIGTERM', 'SIGINT']) {
+    process.on(sig, () => {
+      saveHistory(true).catch(console.error).finally(() => process.exit(0));
+    });
+  }
   server.listen(config.port, config.host, () => console.log(`Панель слушает ${config.host}:${config.port}`));
 }
 

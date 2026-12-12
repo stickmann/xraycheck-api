@@ -12,6 +12,7 @@
     <h1>Проверка узлов</h1>
     <nav>
       <button class="tab active" data-tab="status">Статус</button>
+      <button class="tab" data-tab="history">История</button>
       <button class="tab" data-tab="settings">Настройки</button>
     </nav>
   </header>
@@ -20,6 +21,10 @@
     <div id="alerts"></div>
 
     <section id="tab-status">
+      <div class="toolbar">
+        <span id="check-msg" class="muted"></span>
+        <button id="check-now" class="ghost">Проверить сейчас</button>
+      </div>
       <div id="summary" class="cards"></div>
       <div class="table-wrap">
         <table id="status-table">
@@ -29,6 +34,24 @@
       </div>
       <p class="muted legend" id="legend"></p>
       <p class="muted" id="status-foot"></p>
+    </section>
+
+    <section id="tab-history" hidden>
+      <div class="toolbar">
+        <div class="seg" id="hist-checker"></div>
+      </div>
+      <div class="table-wrap">
+        <table id="hist-table">
+          <thead></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="muted legend" id="hist-legend"></p>
+
+      <div class="panel" style="margin-top:16px">
+        <div class="panel-head"><h2>Сбои за 7 дней</h2></div>
+        <ul id="incidents" class="incidents"></ul>
+      </div>
     </section>
 
     <section id="tab-settings" hidden>
@@ -55,12 +78,7 @@
         </label>
       </div>
 
-      <div class="panel">
-        <div class="panel-head">
-          <h2>Частота проверок</h2>
-        </div>
-        <div id="interval-list" class="interval-list"></div>
-      </div>
+      <div id="checker-settings"></div>
 
       <div class="save-row save-bar">
         <button id="save" class="primary" disabled>Сохранить</button>

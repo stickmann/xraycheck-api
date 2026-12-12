@@ -1,7 +1,7 @@
 FROM node:22-alpine
 ENV NODE_ENV=production DATA_DIR=/data
 WORKDIR /app
-COPY package.json server.js ./
+COPY package.json server.js history.js ./
 COPY public ./public
 RUN mkdir -p /data && chown node:node /data
 USER node

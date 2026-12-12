@@ -1,0 +1,41 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { emptyHistory, record, uptime, prune, parseHistory, KEEP_DAYS } from '../history.js';
+import { validateCheckers, downloadTimeout, config, parseCheckers } from '../server.js';
+
+const base = { checker: 'status', group: 'G', host: 'h' };
+
+test('история: аптайм и сбой открывается после двух неудач, закрывается первой удачей', () => {
+  const h = emptyHistory();
+  const t0 = 1_000_000;
+  record(h, { ...base, t: t0, ok: true, latencyMs: 100 });
+  record(h, { ...base, t: t0 + 60, ok: false });
+  assert.equal(h.incidents.length, 0); // одна неудача — ещё не сбой
+  record(h, { ...base, t: t0 + 120, ok: false });
+  assert.equal(h.incidents.length, 1);
+  assert.equal(h.incidents[0].start, t0 + 60);
+  record(h, { ...base, t: t0 + 180, ok: true, latencyMs: 300 });
+  assert.equal(h.incidents[0].end, t0 + 180);
+  const u = uptime(h, 'status', 'G', 'h', 86400, t0 + 200);
+  assert.equal(u.checks, 4);
+  assert.equal(u.ratio, 0.5);
+  assert.equal(u.avgLatencyMs, 200);
+});
+
+test('история: старое удаляется, битый файл — пустая история', () => {
+  const h = emptyHistory();
+  record(h, { ...base, t: 0, ok: true, latencyMs: 1 });
+  prune(h, (KEEP_DAYS + 1) * 86400);
+  assert.equal(uptime(h, 'status', 'G', 'h', 86400 * 365, (KEEP_DAYS + 1) * 86400), null);
+  assert.deepEqual(parseHistory('{oops').incidents, []);
+});
+
+test('настройки чекеров: проверка значений', () => {
+  config.checkers = parseCheckers('status=http://a,download=http://b');
+  assert.ok(validateCheckers({ nope: {} }).error);
+  assert.ok(validateCheckers({ status: { timeout: 1 } }).error);
+  assert.ok(validateCheckers({ status: { url: 'ftp://x' } }).error);
+  assert.ok(validateCheckers({ download: { minSpeed: 0 } }).error);
+  assert.ok(validateCheckers({ status: { timeout: 10, url: 'https://www.youtube.com/generate_204' } }).value);
+  assert.equal(downloadTimeout(1), 11);
+});
