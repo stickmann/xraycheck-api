@@ -62,6 +62,7 @@ services:
   checker-status:
     <<: *checker
     container_name: xraycheck-status
+    mem_limit: 384m        # до 4 адресов: по процессу xray-checker на каждый
     environment:
       <<: *checker-env
       CHECKER_ID: status

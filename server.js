@@ -163,17 +163,60 @@ export const DOWNLOAD_BYTES = 1000000;
 // Медленно (жёлтый): ответ дольше секунды. Для скачивания чекер отдаёт время до первого байта.
 export const SLOW_MS = 1000;
 export const CHECKER_DEFAULTS = {
-  status: { enabled: true, interval: 120, timeout: 15, url: 'http://cp.cloudflare.com/generate_204' },
+  status: { enabled: true, interval: 120, timeout: 15, urls: ['http://cp.cloudflare.com/generate_204'] },
   download: { enabled: true, interval: 1800, minSpeed: 0.5 },
 };
 export const LIMITS = {
   interval: [60, 86400],
   timeout: [3, 60],
   minSpeed: [0.1, 100],
+  urls: 4, // адресов доступности: каждый — отдельный процесс xray-checker
 };
 
+// Короткие подписи известных адресов; для остальных — имя сайта.
+const URL_LABELS = {
+  'http://cp.cloudflare.com/generate_204': 'Cloudflare',
+  'http://www.gstatic.com/generate_204': 'Google',
+  'https://www.youtube.com/generate_204': 'YouTube',
+  'https://www.instagram.com/robots.txt': 'Instagram',
+};
+export function urlLabel(u) {
+  if (URL_LABELS[u]) return URL_LABELS[u];
+  try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return u; }
+}
+
+function checkUrl(v) {
+  let u;
+  try { u = new URL(v); } catch { return 'Адрес для проверки — неверная ссылка'; }
+  if (typeof v !== 'string' || !/^https?:$/.test(u.protocol) || v.length > 300 || /\s/.test(v)) return 'Адрес для проверки должен начинаться с http:// или https://';
+  return '';
+}
+
 export function checkerSettings(id) {
-  return { enabled: true, interval: 300, timeout: 15, ...CHECKER_DEFAULTS[id], ...state.settings.checkers[id] };
+  return { enabled: true, interval: 300, timeout: 15, ...CHECKER_DEFAULTS[id], ...state.settings?.checkers[id] };
+}
+
+// Что проверяется на самом деле: у доступности — по процессу чекера на каждый адрес,
+// процесс i слушает порт контейнера + i (так их запускает runner/run-checker.sh).
+// id проверки адреса — «status:адрес», чтобы история не путалась при смене порядка адресов.
+export function probes() {
+  const out = [];
+  for (const c of config.checkers) {
+    const s = checkerSettings(c.id);
+    if (c.id === 'status') {
+      s.urls.forEach((u, i) => out.push({ id: `status:${u}`, base: c.id, label: urlLabel(u), target: u, endpoint: shiftPort(c.url, i), enabled: s.enabled }));
+    } else {
+      out.push({ id: c.id, base: c.id, label: c.label, endpoint: c.url, enabled: s.enabled });
+    }
+  }
+  return out;
+}
+
+function shiftPort(url, i) {
+  if (!i) return url;
+  const u = new URL(url);
+  u.port = String(Number(u.port || (u.protocol === 'https:' ? 443 : 80)) + i);
+  return u.toString().replace(/\/+$/, '');
 }
 
 // сколько секунд дать на скачивание DOWNLOAD_BYTES при скорости minSpeed Мбит/с (+3 с на соединение)
@@ -185,7 +228,7 @@ export function validateCheckers(patch) {
   if (!patch || typeof patch !== 'object') return { error: 'checkers должен быть объектом' };
   const out = {};
   const inRange = (v, [a, b]) => typeof v === 'number' && Number.isFinite(v) && v >= a && v <= b;
-  for (const [id, p] of Object.entries(patch)) {
+  for (let [id, p] of Object.entries(patch)) {
     if (!config.checkers.some((c) => c.id === id)) return { error: `нет чекера ${id}` };
     if (!p || typeof p !== 'object') return { error: `настройки ${id} должны быть объектом` };
     const o = {};
@@ -205,11 +248,17 @@ export function validateCheckers(patch) {
       if (!inRange(p.minSpeed, LIMITS.minSpeed)) return { error: 'Минимальная скорость — от 0,1 до 100 Мбит/с' };
       o.minSpeed = p.minSpeed;
     }
-    if ('url' in p) {
-      let u;
-      try { u = new URL(p.url); } catch { return { error: 'Адрес для проверки — неверная ссылка' }; }
-      if (!/^https?:$/.test(u.protocol) || p.url.length > 300 || /\s/.test(p.url)) return { error: 'Адрес для проверки должен начинаться с http:// или https://' };
-      o.url = p.url;
+    // прежний формат: один адрес
+    if ('url' in p && !('urls' in p)) p = { ...p, urls: [p.url] };
+    if ('urls' in p) {
+      if (!Array.isArray(p.urls) || !p.urls.length) return { error: 'Нужен хотя бы один адрес для проверки' };
+      if (p.urls.length > LIMITS.urls) return { error: `Адресов для проверки — не больше ${LIMITS.urls}` };
+      for (const u of p.urls) {
+        const err = checkUrl(u);
+        if (err) return { error: err };
+      }
+      if (new Set(p.urls).size !== p.urls.length) return { error: 'Один и тот же адрес указан дважды' };
+      o.urls = [...p.urls];
     }
     out[id] = o;
   }
@@ -225,7 +274,8 @@ function checkerEnv(id) {
     lines.push(`PROXY_DOWNLOAD_MIN_SIZE=${DOWNLOAD_BYTES}`, `PROXY_DOWNLOAD_TIMEOUT=${t}`, `PROXY_TIMEOUT=${t}`);
   } else {
     lines.push(`PROXY_TIMEOUT=${c.timeout}`);
-    if (c.url) lines.push(`PROXY_STATUS_CHECK_URL=${c.url}`);
+    // по процессу чекера на каждый адрес
+    (c.urls || []).forEach((u, i) => lines.push(`URL_${i + 1}=${u}`));
   }
   if (c.runAt) lines.push(`RUN=${c.runAt}`);
   return lines.join('\n') + '\n';
@@ -393,9 +443,9 @@ export function refreshSubscription() {
 
 // ---------- результаты чекеров ----------
 
-async function checkerGet(c, p) {
+async function checkerGet(endpoint, p) {
   const auth = Buffer.from(`${config.checkerUser}:${config.checkerPass}`).toString('base64');
-  const res = await fetch(c.url + p, { headers: { Authorization: `Basic ${auth}` }, signal: AbortSignal.timeout(5000) });
+  const res = await fetch(endpoint + p, { headers: { Authorization: `Basic ${auth}` }, signal: AbortSignal.timeout(5000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const j = await res.json();
   if (j.success === false) throw new Error(j.error || 'ошибка API');
@@ -403,12 +453,12 @@ async function checkerGet(c, p) {
 }
 
 async function readChecker(c) {
-  if (!checkerSettings(c.id).enabled) return { ok: false, disabled: true, proxies: [] };
+  if (!c.enabled) return { ok: false, disabled: true, proxies: [] };
   try {
     // интервал читаем каждый раз: после смены в настройках чекер перезапускается
     const [proxies, cfg] = await Promise.all([
-      checkerGet(c, '/api/v1/proxies'),
-      checkerGet(c, '/api/v1/config').catch(() => null),
+      checkerGet(c.endpoint, '/api/v1/proxies'),
+      checkerGet(c.endpoint, '/api/v1/config').catch(() => null),
     ]);
     return { ok: true, proxies: proxies || [], config: cfg };
   } catch (e) {
@@ -417,11 +467,11 @@ async function readChecker(c) {
 }
 
 // Сопоставляет результаты чекеров с (подключение, мост) и пишет их в историю.
-function matchResults(results) {
+function matchResults(list, results) {
   const trimmed = new Map([...state.expected].map(([n, v]) => [n.trim(), v]));
   const res = new Map();
   results.forEach((r, i) => {
-    const checker = config.checkers[i].id;
+    const checker = list[i].id;
     for (const p of r.proxies) {
       const where = state.expected.get(p.name) || trimmed.get((p.name || '').trim());
       if (!where) continue;
@@ -442,21 +492,23 @@ function matchResults(results) {
 
 // Опрос чекеров в фоне, чтобы история копилась, даже когда сайт никто не открывает.
 export async function pollCheckers() {
-  matchResults(await Promise.all(config.checkers.map(readChecker)));
+  const list = probes();
+  matchResults(list, await Promise.all(list.map(readChecker)));
 }
 
 export async function buildState() {
-  const results = await Promise.all(config.checkers.map(readChecker));
+  const list = probes();
+  const results = await Promise.all(list.map(readChecker));
   const groupSel = new Set(state.settings.groups.selected);
   const bridgeSel = new Set(state.settings.bridges.selected);
 
-  const res = matchResults(results);
+  const res = matchResults(list, results);
   // после перезапуска чекера результатов нет, пока не пройдёт первая проверка:
   // показываем прошлый результат с пометкой «проверяется»
   const withPrevious = (k, r) => {
     const out = { ...r };
-    for (const c of config.checkers) {
-      if (!checkerSettings(c.id).enabled) { delete out[c.id]; continue; }
+    for (const c of list) {
+      if (!c.enabled) { delete out[c.id]; continue; }
       if (out[c.id]?.lastCheck) continue;
       const prev = state.lastKnown.get(`${c.id}\n${k}`);
       if (prev) out[c.id] = { ...prev, pending: true };
@@ -478,7 +530,7 @@ export async function buildState() {
         tag: m.tag,
         checked: selected && kept.has(m.host),
         results: withPrevious(`${g.key}\n${m.host}`, res.get(`${g.key}\n${m.host}`) || {}),
-        recent: Object.fromEntries(config.checkers.filter((c) => checkerSettings(c.id).enabled)
+        recent: Object.fromEntries(list.filter((c) => c.enabled)
           .map((c) => [c.id, hist.recent(state.history, c.id, g.key, m.host)])),
       })),
     };
@@ -492,12 +544,20 @@ export async function buildState() {
       self: state.self.has(h),
       selected: bridgeSel.has(h),
     })),
-    checkers: config.checkers.map((c, i) => {
+    // проверки, как они видны в таблице: каждый адрес доступности отдельно
+    probes: list.filter((c) => c.enabled).map((c) => {
+      const r = results[list.indexOf(c)];
+      return { id: c.id, base: c.base, label: c.label, target: c.target, ok: r.ok, error: r.error || '', interval: r.config?.checkInterval || null };
+    }),
+    // чекеры для настроек
+    checkers: config.checkers.map((c) => {
       const cs = checkerSettings(c.id);
+      const mine = list.map((p, i) => [p, results[i]]).filter(([p]) => p.base === c.id);
+      const bad = mine.find(([, r]) => !r.ok && !r.disabled);
       return {
-        id: c.id, label: c.label, ok: results[i].ok, error: results[i].error || '',
-        interval: results[i].config?.checkInterval || null,
-        settings: { enabled: cs.enabled, interval: cs.interval, timeout: cs.timeout, url: cs.url, minSpeed: cs.minSpeed },
+        id: c.id, label: c.label, ok: !bad, error: bad?.[1].error || '',
+        interval: mine.find(([, r]) => r.config)?.[1].config.checkInterval || null,
+        settings: { enabled: cs.enabled, interval: cs.interval, timeout: cs.timeout, urls: cs.urls, minSpeed: cs.minSpeed },
         downloadTimeout: c.id === 'download' ? downloadTimeout(cs.minSpeed) : undefined,
         runAt: cs.runAt || null,
       };
@@ -520,7 +580,7 @@ function buildDetails() {
   const now = Date.now() / 1000;
   const groupSel = new Set(state.settings.groups.selected);
   const bridgeSel = new Set(state.settings.bridges.selected);
-  const checkers = config.checkers.filter((c) => checkerSettings(c.id).enabled);
+  const checkers = probes().filter((c) => c.enabled);
   const since = now - 7 * 86400;
   const groups = state.groups.filter((g) => groupSel.has(g.key)).map((g) => ({
     key: g.key,
@@ -544,6 +604,12 @@ function buildDetails() {
 
 async function loadHistory() {
   state.history = hist.parseHistory(await fs.readFile(file('history.json'), 'utf8').catch(() => ''));
+  // раньше адрес доступности был один и история писалась под «status»: переносим её на этот адрес
+  const first = checkerSettings('status').urls?.[0];
+  if (first && hist.renameChecker(state.history, 'status', `status:${first}`)) {
+    state.historyDirty = true;
+    console.log(`История доступности перенесена на адрес ${first}`);
+  }
 }
 
 async function saveHistory(force = false) {

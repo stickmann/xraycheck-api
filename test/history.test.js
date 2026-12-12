@@ -65,3 +65,32 @@ test('история: последние 10 проверок, по часам, �
   assert.deepEqual(hrs[23], { t: t0, ok: 10, total: 12, avgLatencyMs: 105 });
   assert.equal(hrs[0].total, 0);
 });
+
+test('несколько адресов доступности', async () => {
+  const { validateCheckers, probes, config, parseCheckers, urlLabel } = await import('../server.js');
+  config.checkers = parseCheckers('status=http://c-status:2112,download=http://c-dl:2112');
+  assert.deepEqual(validateCheckers({ status: { url: 'http://a.example/' } }).value.status.urls, ['http://a.example/']); // прежний формат
+  assert.ok(validateCheckers({ status: { urls: [] } }).error);
+  assert.ok(validateCheckers({ status: { urls: ['http://a/', 'http://a/'] } }).error);
+  assert.ok(validateCheckers({ status: { urls: ['http://a/', 'http://b/', 'http://c/', 'http://d/', 'http://e/'] } }).error);
+  assert.ok(validateCheckers({ status: { urls: ['http://a/', 'ftp://b/'] } }).error);
+  assert.equal(urlLabel('https://www.instagram.com/robots.txt'), 'Instagram');
+  assert.equal(urlLabel('https://www.example.org/x'), 'example.org');
+  // probes() читает настройки из состояния панели: по умолчанию один адрес Cloudflare
+  const p = probes();
+  assert.deepEqual(p.map((x) => [x.id, x.endpoint]), [
+    ['status:http://cp.cloudflare.com/generate_204', 'http://c-status:2112'],
+    ['download', 'http://c-dl:2112'],
+  ]);
+});
+
+test('история переносится на адрес', async () => {
+  const { renameChecker } = await import('../history.js');
+  const h = emptyHistory();
+  record(h, { ...base, t: 100, ok: false });
+  record(h, { ...base, t: 200, ok: false });
+  assert.equal(renameChecker(h, 'status', 'status:http://x/'), true);
+  assert.deepEqual(Object.keys(h.series), ['status:http://x/\nG\nh']);
+  assert.equal(h.incidents[0].checker, 'status:http://x/');
+  assert.equal(renameChecker(h, 'status', 'status:http://x/'), false);
+});

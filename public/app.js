@@ -71,7 +71,9 @@ async function api(path, body) {
   return j;
 }
 
-const active = () => data.checkers.filter((c) => c.settings.enabled);
+// проверки, как они видны в таблице: у доступности — по одной на каждый адрес
+const active = () => data.probes;
+const baseOf = (p) => data.checkers.find((c) => c.id === p.base) || { settings: {} };
 
 // ---------- статус ----------
 
@@ -83,7 +85,13 @@ function renderAlerts() {
   $('#alerts').innerHTML = a.map(([t, m]) => `<div class="alert ${t}">${esc(m)}</div>`).join('');
 }
 
-const isDown = (m) => Object.values(m.results).some((r) => r && r.lastCheck && !r.online);
+// Узел не работает, если не прошла главная проверка — первая в списке (обычно «есть ли интернет»).
+// Ошибка остальных адресов (например, не открылся Instagram) видна в их строке, но узел мёртвым не делает.
+const isDown = (m) => {
+  const main = active()[0];
+  const r = main && m.results[main.id];
+  return !!(r && r.lastCheck && !r.online);
+};
 function rowState(ms) {
   const down = ms.filter(isDown).length;
   if (!down) return '';
@@ -96,24 +104,26 @@ const tm = (sec) => new Date(sec * 1000).toLocaleTimeString('ru-RU', { hour: '2-
 // цвет одной проверки: ok — работает, warn — медленно, bad — ошибка, none — не было
 const level = (ok, latencyMs) => (!ok ? 'bad' : latencyMs > data.slowMs ? 'warn' : 'ok');
 
-function cellTitle(c) {
-  if (c.id === 'download') return `Скачивание 1 МБ не медленнее ${num(c.settings.minSpeed)} Мбит/с. Число — время до первого байта: скорость xray-checker не сообщает.`;
-  return `Доступность: ${c.settings.url}. Число — время ответа.`;
+function cellTitle(p) {
+  const s = baseOf(p).settings;
+  if (p.base === 'download') return `Скачивание 1 МБ не медленнее ${num(s.minSpeed)} Мбит/с. Число — время до первого байта: скорость xray-checker не сообщает.`;
+  return `Открывает ${p.target} через узел. Число — время до первого байта ответа, таймаут ${s.timeout} с.`;
 }
 
-function checkCell(m, c, extra = '') {
-  const r = m.results[c.id];
-  const recent = m.recent?.[c.id] || [];
+// строка проверки в ячейке: подпись, последний замер, 10 последних проверок
+function checkLine(m, p) {
+  const r = m.results[p.id];
+  const recent = m.recent?.[p.id] || [];
   const dots = Array.from({ length: 10 }, (_, i) => recent[i - (10 - recent.length)]);
   const dotsHtml = dots.map((x) => (x
     ? `<i class="h ${level(x.ok, x.latencyMs)}" title="${tm(x.t)} · ${x.ok ? `${x.latencyMs} мс` : 'ошибка'}"></i>`
     : '<i class="h none" title="проверки ещё не было"></i>')).join('');
   let v;
-  if (!r?.lastCheck) v = `<span class="v muted">${r ? 'ждёт' : '—'}</span>`;
-  else if (!r.online) v = '<span class="v t-bad">ошибка</span>';
-  else v = `<span class="v t-${level(true, r.latencyMs)}">${r.latencyMs} мс</span>`;
-  const pend = r?.pending ? ' pending' : '';
-  return `<td class="cc${extra}${pend}" title="${esc(cellTitle(c))}">${v}${r?.pending ? '<span class="chk">проверяется</span>' : ''}<span class="hist">${dotsHtml}</span></td>`;
+  if (!r?.lastCheck) v = `<span class="muted">${r ? 'ждёт' : '—'}</span>`;
+  else if (!r.online) v = '<span class="t-bad">ошибка</span>';
+  else v = `<span class="t-${level(true, r.latencyMs)}">${r.latencyMs} мс</span>`;
+  return `<div class="ln${r?.pending ? ' pending' : ''}" title="${esc(cellTitle(p))}${r?.pending ? ' Сейчас проверяется.' : ''}">
+    <span class="lb">${esc(p.label)}</span><span class="lv">${v}</span><span class="hist">${dotsHtml}</span></div>`;
 }
 
 function renderStatus() {
@@ -125,24 +135,22 @@ function renderStatus() {
   $('#summary').innerHTML = checkers.map((c) => {
     const vals = checked.map((m) => m.results[c.id]).filter((r) => r && r.lastCheck);
     const up = vals.filter((r) => r.online).length;
+    const bs = baseOf(c).settings;
     const sub = !c.ok ? 'не отвечает'
-      : c.id === 'download' ? `${every(c.interval)} · не медленнее ${num(c.settings.minSpeed)} Мбит/с`
-      : `${every(c.interval)} · таймаут ${c.settings.timeout} с`;
+      : c.base === 'download' ? `${every(c.interval)} · не медленнее ${num(bs.minSpeed)} Мбит/с`
+      : `${every(c.interval)} · таймаут ${bs.timeout} с`;
     return `<div class="card ${vals.length - up ? 'bad' : ''}"><div class="label">${esc(c.label)}</div>
       <div class="value">${up}<small> / ${checked.length} работают</small></div>
       <div class="sub">${esc(sub)}</div></div>`;
   }).join('') || '<div class="card"><div class="label">Все проверки выключены</div></div>';
 
-  const nc = Math.max(1, checkers.length);
-  const ncols = 2 + Math.max(1, bridges.length) * nc;
-  const two = checkers.length > 1;
-  const bridgeHead = bridges.map((b) => `<th colspan="${nc}" class="bh sep">${esc(b.label)}${b.self ? '<span class="badge" title="Мост — этот же сервер">самопроверка</span>' : ''}
-      ${b.label !== b.host ? `<span class="host-sub">${esc(b.host)}</span>` : ''}</th>`).join('') || `<th colspan="${nc}"></th>`;
-  const sub = two ? `<tr class="subh">${(bridges.length ? bridges : [null]).map(() => checkers.map((c, i) => `<th class="${i ? '' : 'sep'}">${esc(c.label.toLowerCase())}</th>`).join('')).join('')}</tr>` : '';
-  const rs = two ? ' rowspan="2"' : '';
-  $('#status-table thead').innerHTML = `<tr><th${rs}>Подключение</th>${bridgeHead}<th${rs}>Проверено</th></tr>${sub}`;
+  const nc = 1; // по столбцу на мост, проверки — строками в ячейке
+  const ncols = 2 + Math.max(1, bridges.length);
+  const bridgeHead = bridges.map((b) => `<th class="bh sep">${esc(b.label)}${b.self ? '<span class="badge" title="Мост — этот же сервер">самопроверка</span>' : ''}
+      ${b.label !== b.host ? `<span class="host-sub">${esc(b.host)}</span>` : ''}</th>`).join('') || '<th></th>';
+  $('#status-table thead').innerHTML = `<tr><th>Подключение</th>${bridgeHead}<th>Проверено</th></tr>`;
 
-  const cellsFor = (m) => checkers.map((c, i) => checkCell(m, c, i ? '' : ' sep')).join('') || '<td class="sep"></td>';
+  const cellsFor = (m) => `<td class="cc sep">${checkers.map((c) => checkLine(m, c)).join('') || '<span class="muted">—</span>'}</td>`;
   const rows = [];
   const row = (g, ms, cells) => {
     const open = expanded.has(g.key);
@@ -173,7 +181,7 @@ function renderStatus() {
 
   const legend = [];
   if (bridges.some((b) => b.self)) legend.push('«Самопроверка»: этот мост — тот же сервер, где работает панель. Колонка показывает путь от моста до зарубежного узла, но не то, доступен ли мост клиентам.');
-  if (bridges.length) legend.push('Жёлтое подключение — часть мостов не работает, но балансировщик уводит клиентов на живые; красное — не работает ни один.');
+  if (bridges.length) legend.push(`Жёлтое подключение — часть мостов не работает, но балансировщик уводит клиентов на живые; красное — не работает ни один. Цвет подключения — по проверке «${active()[0]?.label || ''}» (первая в списке).`);
   $('#legend').innerHTML = `<span>Нажмите на подключение, чтобы раскрыть подробности. Кружки — последние 10 проверок, справа самая свежая:</span>
     <span><i class="h ok"></i>работает</span><span><i class="h warn"></i>медленно, дольше ${num(data.slowMs / 1000)} с</span>
     <span><i class="h bad"></i>ошибка</span><span><i class="h none"></i>ещё не проверялось</span>`
@@ -240,7 +248,8 @@ function detailBlock(g) {
       prev.start = Math.min(prev.start, x.start);
     } else items.push({ ...x, checkers: [x.checker] });
   }
-  const labelOf = (id) => data.checkers.find((c) => c.id === id)?.label.toLowerCase() || id;
+  const labelOf = (id) => data.probes.find((c) => c.id === id)?.label
+    || (id.startsWith('status:') ? id.slice(7).replace(/^https?:\/\/(www\.)?/, '').split('/')[0] : id);
   const inc = items.map((it) => `<li>
       <span class="when">${it.end === null ? `сейчас, с ${tm(it.start)}` : when(it.start)}</span>
       <span>${g.standalone ? '' : `через <b>${esc(bridgeLabel(it.host))}</b>`}</span>
@@ -296,12 +305,21 @@ function checkerPanel(c) {
     perCheck = STATUS_BYTES;
     fields.push(`<label>Таймаут</label><div class="field"><select data-c="${c.id}" data-f="timeout">${options(TIMEOUTS, s.timeout, (v) => `${v} с`)}</select>
       <span class="muted">не ответил за это время — недоступен</span></div>`);
-    const preset = URL_PRESETS.some(([u]) => u === s.url);
-    const custom = draftCheckers?.[c.id]?.customUrl || !preset;
-    fields.push(`<label>Что открывать</label><div class="field">
-      <select data-c="${c.id}" data-f="urlPreset">${URL_PRESETS.map(([u, l]) => `<option value="${esc(u)}" ${!custom && u === s.url ? 'selected' : ''}>${esc(l)}</option>`).join('')}
-        <option value="" ${custom ? 'selected' : ''}>Свой адрес…</option></select>
-      ${custom ? `<input type="text" data-c="${c.id}" data-f="url" value="${esc(s.url)}" placeholder="https://example.com/">` : ''}</div>`);
+    const urls = s.urls || [];
+    const max = data.limits.urls;
+    const rows = urls.map((url, i) => {
+      const custom = isCustom(c, i);
+      return `<div class="urow">
+        <select data-c="${c.id}" data-f="urlPreset" data-i="${i}">${URL_PRESETS.map(([u, l]) => `<option value="${esc(u)}" ${!custom && u === url ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+          <option value="" ${custom ? 'selected' : ''}>Свой адрес…</option></select>
+        ${custom ? `<input type="text" data-c="${c.id}" data-f="url" data-i="${i}" value="${esc(url)}" placeholder="https://example.com/">` : ''}
+        ${urls.length > 1 ? `<button class="ghost" data-c="${c.id}" data-act="url-del" data-i="${i}" title="Убрать адрес">✕</button>` : ''}</div>`;
+    }).join('');
+    const add = urls.length < max
+      ? `<div class="urow"><button class="ghost" data-c="${c.id}" data-act="url-add">+ Добавить адрес</button>
+         <span class="muted">до ${max} адресов; каждый — отдельный процесс чекера, около 50 МБ памяти</span></div>` : '';
+    fields.push(`<label>Что открывать</label><div class="field urls">${rows}${add}</div>`);
+    perCheck *= Math.max(1, urls.length);
   }
   const day = s.interval ? nodes * perCheck * (86400 / s.interval) : 0;
   fields.push(`<span class="muted est">≈ ${size(day)} в сутки, ${size(day * 30)} в месяц на ${nodes} узлов</span>`);
@@ -339,6 +357,22 @@ function renderSettings() {
     : 'Ссылка на подписку не задана — вставьте её ниже.';
   $('#sub-save').textContent = s.url ? 'Сменить' : 'Сохранить';
   $('#refresh').disabled = !s.url;
+}
+
+// свой адрес или из списка: в черновике помним выбор «Свой адрес…», даже пока поле пустое
+function isCustom(c, i) {
+  const flag = draftCheckers?.[c.id]?.customAt?.[i];
+  if (flag !== undefined) return flag;
+  return !URL_PRESETS.some(([u]) => u === cs(c).urls?.[i]);
+}
+
+function editUrls(id, fn) {
+  const c = data.checkers.find((x) => x.id === id);
+  const urls = [...(cs(c).urls || [])];
+  const customAt = urls.map((_, i) => isCustom(c, i));
+  fn(urls, customAt);
+  setDraft(id, 'urls', urls);
+  setDraft(id, 'customAt', customAt);
 }
 
 function setDraft(id, field, value) {
@@ -381,16 +415,39 @@ document.addEventListener('change', (e) => {
     const { c, f } = t.dataset;
     if (f === 'enabled') setDraft(c, 'enabled', t.checked);
     else if (f === 'urlPreset') {
-      if (t.value) { setDraft(c, 'url', t.value); setDraft(c, 'customUrl', false); }
-      else setDraft(c, 'customUrl', true);
-    } else if (f === 'url') setDraft(c, 'url', t.value.trim());
+      const i = Number(t.dataset.i);
+      editUrls(c, (urls, customAt) => {
+        if (t.value) { urls[i] = t.value; customAt[i] = false; } else customAt[i] = true;
+      });
+    } else if (f === 'url') {
+      const i = Number(t.dataset.i);
+      editUrls(c, (urls) => { urls[i] = t.value.trim(); });
+    }
     else setDraft(c, f, Number(t.value));
   } else return;
   $('#save-msg').textContent = '';
   renderSettings();
 });
 document.addEventListener('input', (e) => {
-  if (e.target.dataset?.f === 'url') { setDraft(e.target.dataset.c, 'url', e.target.value.trim()); $('#save').disabled = false; }
+  if (e.target.dataset?.f === 'url') {
+    const i = Number(e.target.dataset.i);
+    editUrls(e.target.dataset.c, (urls) => { urls[i] = e.target.value.trim(); });
+    $('#save').disabled = false;
+  }
+});
+$('#checker-settings').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-act]');
+  if (!b) return;
+  const { c, act } = b.dataset;
+  editUrls(c, (urls, customAt) => {
+    if (act === 'url-del') { urls.splice(Number(b.dataset.i), 1); customAt.splice(Number(b.dataset.i), 1); }
+    if (act === 'url-add') {
+      const next = URL_PRESETS.find(([u]) => !urls.includes(u));
+      urls.push(next ? next[0] : '');
+      customAt.push(!next);
+    }
+  });
+  renderSettings();
 });
 $('#auto-add').addEventListener('change', (e) => { draftAuto = e.target.checked; renderSettings(); });
 $('#sel-all').addEventListener('click', () => { draftGroups = new Set(data.groups.map((g) => g.key)); renderSettings(); });
@@ -404,7 +461,7 @@ $('#save').addEventListener('click', async () => {
     if (draftCheckers) {
       checkers = {};
       for (const [id, d] of Object.entries(draftCheckers)) {
-        const { customUrl, ...rest } = d;
+        const { customAt, ...rest } = d;
         if (Object.keys(rest).length) checkers[id] = rest;
       }
     }

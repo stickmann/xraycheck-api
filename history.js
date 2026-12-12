@@ -71,6 +71,20 @@ export function uptime(h, checker, group, host, sec, now = Date.now() / 1000) {
   return total ? { ratio: ok / total, checks: total, avgLatencyMs: ok ? Math.round(lat / ok) : null } : null;
 }
 
+// Переименовывает проверку в истории (ряды и сбои). Возвращает true, если было что переносить.
+export function renameChecker(h, from, to) {
+  let changed = false;
+  for (const key of Object.keys(h.series)) {
+    if (!key.startsWith(`${from}\n`)) continue;
+    const nk = to + key.slice(from.length);
+    if (!h.series[nk]) h.series[nk] = h.series[key];
+    delete h.series[key];
+    changed = true;
+  }
+  for (const x of h.incidents) if (x.checker === from) { x.checker = to; changed = true; }
+  return changed;
+}
+
 // Последние проверки: [{ t, ok, latencyMs }], старые первыми.
 export function recent(h, checker, group, host) {
   const s = h.series[seriesKey(checker, group, host)];

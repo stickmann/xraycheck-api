@@ -138,3 +138,14 @@ tr.detail td { background: #1b2027; padding: 4px 18px 20px; white-space: normal;
 .bars b.stack span { display: block; min-height: 3px; }
 .bars b.stack .ok { background: #2fbf7199; } .bars b.stack .warn { background: var(--warn); } .bars b.stack .bad { background: var(--bad); }
 .dnote { font-size: 11px; color: var(--bad); margin-top: 3px; }
+/* строки проверок в ячейке моста */
+td.cc { padding-top: 8px; padding-bottom: 8px; }
+.ln { display: grid; grid-template-columns: minmax(64px, auto) 64px auto; align-items: center; gap: 8px; font-size: 13px; line-height: 1.9; }
+.ln .lb { color: var(--muted); font-size: 12px; max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
+.ln .lv { font-variant-numeric: tabular-nums; font-weight: 500; }
+.ln .hist { margin-top: 0; }
+.ln.pending { opacity: .55; }
+/* список адресов в настройках */
+.field.urls { display: grid; gap: 6px; }
+.urow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.urow input[type=text] { width: 300px; }
