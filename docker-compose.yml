@@ -51,6 +51,8 @@ services:
       WEB_PASSWORD: ${WEB_PASSWORD:?задайте WEB_PASSWORD в .env}
       BRIDGE_NAMES: ${BRIDGE_NAMES:-}     # подписи мостов: адрес=имя,адрес=имя
       SELF_BRIDGES: ${SELF_BRIDGES:-}     # мосты на этом же сервере (обычно определяются сами)
+      LOGIN_MAX_FAILS: ${LOGIN_MAX_FAILS:-3}       # неверных паролей с одного IP до бана
+      LOGIN_BAN_MINUTES: ${LOGIN_BAN_MINUTES:-120} # на сколько бан
       TZ: Europe/Moscow
     volumes:
       - data:/data

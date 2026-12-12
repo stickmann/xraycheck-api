@@ -7,6 +7,7 @@ import dns from 'node:dns/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import * as hist from './history.js';
+import { createGuard, clientIp } from './guard.js';
 
 const env = process.env;
 const CHECKER_LABELS = { status: 'Доступность', download: 'Скачивание', ip: 'Смена IP' };
@@ -31,6 +32,8 @@ export const config = {
   selfBridges: new Set((env.SELF_BRIDGES || '').split(',').map((s) => s.trim()).filter(Boolean)),
   serverIp: env.SERVER_IP || '',
   ipCheckUrl: env.IP_CHECK_URL || 'https://api.ipify.org',
+  loginMaxFails: Math.max(1, Number(env.LOGIN_MAX_FAILS || 3)),
+  loginBanMinutes: Math.max(1, Number(env.LOGIN_BAN_MINUTES || 120)),
 };
 
 // CHECKERS=status=http://checker-status:2112,download=http://checker-download:2112
@@ -559,14 +562,39 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(x, y);
 }
 
-function authorized(req) {
-  if (!config.webPass) return true;
+// 'ok' — пароль верный (или не задан), 'none' — пароля не прислали, 'bad' — неверный
+function checkAuth(req) {
+  if (!config.webPass) return 'ok';
   const h = req.headers.authorization || '';
-  if (!h.startsWith('Basic ')) return false;
+  if (!h.startsWith('Basic ')) return 'none';
   const [u, ...rest] = Buffer.from(h.slice(6), 'base64').toString('utf8').split(':');
   const okUser = safeEqual(u, config.webUser);
   const okPass = safeEqual(rest.join(':'), config.webPass);
-  return okUser && okPass;
+  return okUser && okPass ? 'ok' : 'bad';
+}
+
+const guard = createGuard({ maxFails: config.loginMaxFails, banSec: config.loginBanMinutes * 60 });
+
+function sendBanned(res, ip, sec) {
+  res.writeHead(429, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': String(sec), 'Cache-Control': 'no-store' });
+  res.end(`Слишком много неверных паролей. Вход с ${ip} закрыт ещё на ${Math.ceil(sec / 60)} мин.\n`);
+}
+
+// Пускает дальше или сам отвечает 401/429.
+function gate(req, res) {
+  const ip = clientIp(req);
+  const left = guard.bannedFor(ip);
+  if (left) { sendBanned(res, ip, left); return false; }
+  const a = checkAuth(req);
+  if (a === 'ok') { guard.success(ip); return true; }
+  if (a === 'bad' && guard.fail(ip, req.headers.authorization)) {
+    console.warn(`Бан ${ip} на ${config.loginBanMinutes} мин: ${config.loginMaxFails} неверных пароля подряд`);
+    sendBanned(res, ip, config.loginBanMinutes * 60);
+    return false;
+  }
+  res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="xraycheck", charset="UTF-8"' });
+  res.end('Unauthorized');
+  return false;
 }
 
 function send(res, code, body, type = 'application/json; charset=utf-8') {
@@ -611,10 +639,7 @@ export const server = http.createServer(async (req, res) => {
   try {
     // чекеры ждут файл с узлами сами (runner/run-checker.sh), поэтому панель здорова и без подписки
     if (url.pathname === '/healthz') return send(res, 200, 'ok', 'text/plain');
-    if (!authorized(req)) {
-      res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="xraycheck", charset="UTF-8"' });
-      return res.end('Unauthorized');
-    }
+    if (!gate(req, res)) return;
     if (req.method === 'GET' && STATIC[url.pathname]) {
       const [body, type] = staticCache[url.pathname];
       return send(res, 200, body, type);
@@ -718,6 +743,7 @@ export async function start() {
   setInterval(() => refreshSubscription().catch(console.error), config.subscriptionRefresh * 1000).unref();
   setInterval(() => pollCheckers().catch(console.error), 20000).unref();
   setInterval(() => saveHistory().catch(console.error), 120000).unref();
+  setInterval(() => guard.sweep(), 600000).unref();
   // docker stop: сохранить историю и выйти
   for (const sig of ['SIGTERM', 'SIGINT']) {
     process.on(sig, () => {
