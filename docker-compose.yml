@@ -10,7 +10,7 @@ x-checker: &checker
       condition: service_healthy
 
 x-checker-env: &checker-env
-  SUBSCRIPTION_URL: file:///data/nodes.txt   # список пишет панель
+  SUBSCRIPTION_URL: file:///data/nodes.json   # список пишет панель
   SUBSCRIPTION_UPDATE: "true"
   SUBSCRIPTION_UPDATE_INTERVAL: "30"         # как быстро подхватываются настройки
   METRICS_PROTECTED: "true"
@@ -32,6 +32,8 @@ services:
       CHECKER_PASS: ${CHECKER_PASS}
       WEB_USER: ${WEB_USER:-admin}
       WEB_PASSWORD: ${WEB_PASSWORD:?задайте WEB_PASSWORD в .env}
+      BRIDGE_NAMES: ${BRIDGE_NAMES:-}     # подписи мостов: адрес=имя,адрес=имя
+      SELF_BRIDGES: ${SELF_BRIDGES:-}     # мосты на этом же сервере (обычно определяются сами)
       TZ: Europe/Moscow
     volumes:
       - data:/data

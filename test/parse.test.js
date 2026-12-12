@@ -1,35 +1,39 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSubscription, parseCheckers } from '../server.js';
+import { parseSubscription, bridgesOf, checkerNames, parseCheckers, parseMap } from '../server.js';
 
-const vless = 'vless://id@bridge.example.com:443?type=xhttp&security=reality#%F0%9F%87%B1%F0%9F%87%BB%20%D0%9B%D0%B0%D1%82%D0%B2%D0%B8%D1%8F';
-const vmess = 'vmess://' + Buffer.from(JSON.stringify({ ps: 'VMess узел', add: 'a.example', port: 8443 })).toString('base64');
+const vless = (tag, address) => ({ tag, protocol: 'vless', settings: { vnext: [{ address, port: 443, users: [{ id: 'x' }] }] } });
+const sub = [
+  { remarks: '🇱🇻 Латвия', outbounds: [vless('proxy', 'b1.example'), vless('proxy-2', 'b2.example'), vless('proxy-3', 'b3.example'), { tag: 'direct', protocol: 'freedom' }] },
+  { remarks: 'LTE', outbounds: [vless('proxy', 'cdn.example'), { tag: 'block', protocol: 'blackhole' }] },
+  { remarks: 'Россия (обратный VPN) 🇷🇺 ', outbounds: [vless('proxy', 'b1.example'), vless('proxy-2', 'b2.example')] },
+];
 
-test('base64-подписка: имя, хост, порт', () => {
-  const nodes = parseSubscription(Buffer.from([vless, vmess, 'мусор'].join('\n')).toString('base64'));
-  assert.equal(nodes.length, 2);
-  assert.deepEqual([nodes[0].name, nodes[0].host, nodes[0].port], ['🇱🇻 Латвия', 'bridge.example.com', '443']);
-  assert.deepEqual([nodes[1].name, nodes[1].host, nodes[1].port], ['VMess узел', 'a.example', '8443']);
-  assert.equal(nodes[0].link, vless);
+test('JSON-подписка: группы, участники, мосты', () => {
+  const groups = parseSubscription(JSON.stringify(sub));
+  assert.deepEqual(groups.map((g) => g.key), ['🇱🇻 Латвия', 'LTE', 'Россия (обратный VPN) 🇷🇺']);
+  assert.equal(groups[2].remarks, 'Россия (обратный VPN) 🇷🇺 '); // для чекера — как в подписке
+  assert.deepEqual(groups[0].members.map((m) => [m.tag, m.host, m.port]), [['proxy', 'b1.example', '443'], ['proxy-2', 'b2.example', '443'], ['proxy-3', 'b3.example', '443']]);
+  assert.deepEqual(bridgesOf(groups), ['b1.example', 'b2.example', 'b3.example']); // LTE — не мост
 });
 
-test('подписка открытым текстом', () => {
-  assert.equal(parseSubscription(`${vless}\n${vless}\n`).length, 2);
+test('имена как у xray-checker', () => {
+  const [lv] = parseSubscription(JSON.stringify(sub));
+  assert.deepEqual(checkerNames(lv.remarks, lv.members), ['🇱🇻 Латвия | proxy', '🇱🇻 Латвия | proxy-2', '🇱🇻 Латвия | proxy-3']);
+  assert.deepEqual(checkerNames(lv.remarks, lv.members.slice(1, 2)), ['🇱🇻 Латвия']); // один участник — имя группы
+  const dup = [{ tag: 'p', host: 'a', port: '1' }, { tag: 'p', host: 'b', port: '2' }];
+  assert.deepEqual(checkerNames('X', dup), ['X | p (a:1)', 'X | p (b:2)']);
 });
 
-test('одинаковые имена получают разные ключи', () => {
-  const keys = parseSubscription(`${vless}\n${vless}`).map((n) => n.key);
-  assert.deepEqual(keys, ['🇱🇻 Латвия', '🇱🇻 Латвия #2']);
+test('не JSON и заглушки панели — понятная ошибка', () => {
+  assert.throws(() => parseSubscription('dmxlc3M6Ly8='), /не JSON/);
+  assert.throws(() => parseSubscription(JSON.stringify([{ remarks: 'App not supported', outbounds: [vless('proxy', '0.0.0.0')] }])), /заглушку/);
 });
 
-test('пустой или битый ответ', () => {
-  assert.deepEqual(parseSubscription(''), []);
-  assert.deepEqual(parseSubscription('<html>не подписка</html>'), []);
-});
-
-test('CHECKERS', () => {
+test('CHECKERS и BRIDGE_NAMES', () => {
   assert.deepEqual(parseCheckers('status=http://a:2112/, download=http://b:2112'), [
     { id: 'status', label: 'Доступность', url: 'http://a:2112' },
     { id: 'download', label: 'Скачивание', url: 'http://b:2112' },
   ]);
+  assert.deepEqual([...parseMap('b1.example=RU1 · fatmetal,b2.example=RU2')], [['b1.example', 'RU1 · fatmetal'], ['b2.example', 'RU2']]);
 });

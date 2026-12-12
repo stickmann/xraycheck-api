@@ -27,22 +27,31 @@
           <tbody></tbody>
         </table>
       </div>
+      <p class="muted legend" id="legend"></p>
       <p class="muted" id="status-foot"></p>
     </section>
 
     <section id="tab-settings" hidden>
       <div class="panel">
         <div class="panel-head">
-          <h2>Какие узлы проверять</h2>
+          <h2>Мосты</h2>
+        </div>
+        <p class="muted hint">Через какие мосты проверять страны с балансировщиком.</p>
+        <ul id="bridge-list" class="check-list"></ul>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Подключения</h2>
           <div class="actions">
             <button id="sel-all" class="ghost">Выбрать все</button>
             <button id="sel-none" class="ghost">Снять все</button>
           </div>
         </div>
-        <ul id="node-list"></ul>
+        <ul id="group-list" class="check-list"></ul>
         <label class="switch">
           <input type="checkbox" id="auto-add">
-          <span>Сразу проверять новые узлы, когда они появляются в подписке</span>
+          <span>Сразу проверять новые подключения и мосты, когда они появляются в подписке</span>
         </label>
         <div class="save-row">
           <button id="save" class="primary" disabled>Сохранить</button>

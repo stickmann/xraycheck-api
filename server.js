@@ -1,8 +1,9 @@
-// Панель для xray-checker: выбор узлов и сводка результатов проверок.
+// Панель для xray-checker: выбор подключений и мостов, сводка проверок «подключение × мост».
 // Без зависимостей, только Node.js 22.
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
+import dns from 'node:dns/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
@@ -14,79 +15,115 @@ export const config = {
   host: env.HOST || '0.0.0.0',
   dataDir: env.DATA_DIR || '/data',
   subscriptionUrl: env.SUBSCRIPTION_URL || '',
-  subscriptionUserAgent: env.SUBSCRIPTION_USER_AGENT || 'Xray-Checker',
+  // Remnawave отдаёт JSON-конфиги с балансировщиками только «приложениям» с HWID.
+  // По умолчанию — те же заголовки, что шлёт xray-checker с SUBSCRIPTION_JSON_FORMAT.
+  subscriptionUserAgent: env.SUBSCRIPTION_USER_AGENT || 'Happ/1.0',
+  subscriptionHwid: env.SUBSCRIPTION_HWID || '0JLQq9Ca0JvQrtCn0Jgg0JHQm9Cp0KLQrCBIV0lE',
   subscriptionRefresh: Number(env.SUBSCRIPTION_REFRESH || 600),
   checkers: parseCheckers(env.CHECKERS || ''),
   checkerUser: env.CHECKER_USER || 'admin',
   checkerPass: env.CHECKER_PASS || '',
   webUser: env.WEB_USER || 'admin',
   webPass: env.WEB_PASSWORD || '',
+  bridgeNames: parseMap(env.BRIDGE_NAMES || ''),
+  selfBridges: new Set((env.SELF_BRIDGES || '').split(',').map((s) => s.trim()).filter(Boolean)),
+  serverIp: env.SERVER_IP || '',
+  ipCheckUrl: env.IP_CHECK_URL || 'https://api.ipify.org',
 };
 
 // CHECKERS=status=http://checker-status:2112,download=http://checker-download:2112
 export function parseCheckers(s) {
-  return s.split(',').map((x) => x.trim()).filter(Boolean).map((x) => {
-    const i = x.indexOf('=');
-    const id = x.slice(0, i).trim();
-    return { id, label: CHECKER_LABELS[id] || id, url: x.slice(i + 1).trim().replace(/\/+$/, '') };
-  });
+  return [...parseMap(s)].map(([id, url]) => ({ id, label: CHECKER_LABELS[id] || id, url: url.replace(/\/+$/, '') }));
+}
+
+// "a=1,b=2" → Map
+export function parseMap(s) {
+  const m = new Map();
+  for (const part of s.split(',')) {
+    const i = part.indexOf('=');
+    if (i > 0) m.set(part.slice(0, i).trim(), part.slice(i + 1).trim());
+  }
+  return m;
 }
 
 // ---------- подписка ----------
 
-const LINK_RE = /^(vless|vmess|trojan|ss|hysteria2|hy2|tuic|wg|socks|socks5h?|http|https):\/\//i;
+const PROXY_PROTOCOLS = new Set(['vless', 'vmess', 'trojan', 'shadowsocks', 'hysteria', 'hysteria2', 'socks', 'http', 'wireguard']);
 
-function b64decode(s) {
-  s = s.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
-  return Buffer.from(s + '='.repeat((4 - (s.length % 4)) % 4), 'base64').toString('utf8');
+function outboundAddress(o) {
+  const s = o.settings || {};
+  const srv = s.vnext?.[0] || s.servers?.[0] || s.peers?.[0] || s;
+  let host = srv.address || '';
+  let port = srv.port || '';
+  if (!host && srv.endpoint) [host, port] = String(srv.endpoint).split(/:(?=\d+$)/);
+  return { host: String(host), port: String(port || '') };
 }
 
-export function parseSubscription(body) {
-  let text = body.trim();
-  if (!text.split(/\r?\n/).some((l) => LINK_RE.test(l.trim()))) {
-    try { text = b64decode(text); } catch { return []; }
+// Подписка Remnawave в JSON: массив конфигов Xray, у каждого remarks и outbounds.
+// Группа = конфиг (страна или отдельное подключение), участники = прокси-outbound'ы (мосты).
+export function parseSubscription(text) {
+  let data;
+  try { data = JSON.parse(text); } catch {
+    throw new Error(`панель вернула не JSON: «${text.trim().slice(0, 60)}…». Включите JSON в настройках подписки Remnawave`);
   }
-  const nodes = [];
+  if (!Array.isArray(data)) data = [data];
+  const groups = [];
   const seen = new Map();
-  for (const raw of text.split(/\r?\n/)) {
-    const link = raw.trim();
-    if (!LINK_RE.test(link)) continue;
-    const n = describeLink(link);
-    // одинаковые имена различаем, чтобы настройки не путались
-    const count = (seen.get(n.name) || 0) + 1;
-    seen.set(n.name, count);
-    n.key = count > 1 ? `${n.name} #${count}` : n.name;
-    nodes.push(n);
+  for (const c of data) {
+    const remarks = typeof c.remarks === 'string' ? c.remarks : '';
+    const members = [];
+    for (const o of c.outbounds || []) {
+      if (!PROXY_PROTOCOLS.has(o.protocol)) continue;
+      const { host, port } = outboundAddress(o);
+      members.push({ tag: o.tag || `${host}:${port}`, host, port, protocol: o.protocol, outbound: o });
+    }
+    if (!members.length) continue;
+    const name = remarks.trim() || members[0].host;
+    const count = (seen.get(name) || 0) + 1;
+    seen.set(name, count);
+    groups.push({ key: count > 1 ? `${name} #${count}` : name, name, remarks, members });
   }
-  return nodes;
+  if (groups.length === 1 && /not supported|no hosts|expired|disabled|limited/i.test(groups[0].name)) {
+    throw new Error(`панель вернула заглушку «${groups[0].name}» — проверьте HWID, User-Agent и статус пользователя`);
+  }
+  return groups;
 }
 
-function describeLink(link) {
-  const protocol = link.slice(0, link.indexOf(':')).toLowerCase();
-  let name = '', host = '', port = '';
-  try {
-    if (protocol === 'vmess') {
-      const j = JSON.parse(b64decode(link.slice(8).split('#')[0]));
-      name = j.ps || ''; host = j.add || ''; port = String(j.port || '');
-    } else {
-      const u = new URL(link);
-      name = decodeURIComponent(u.hash.slice(1));
-      host = u.hostname; port = u.port;
-    }
-  } catch { /* необычная ссылка: оставим что есть */ }
-  return { name: name.trim() || `${protocol}://${host}:${port}`, protocol, host, port, link };
+// Мосты — адреса, которые встречаются в балансировщиках (группах из нескольких outbound'ов).
+export function bridgesOf(groups) {
+  const out = [];
+  for (const g of groups) {
+    if (g.members.length < 2) continue;
+    for (const m of g.members) if (!out.includes(m.host)) out.push(m.host);
+  }
+  return out;
+}
+
+// Имя, под которым xray-checker покажет участника (повторяет nameGroupedProxies).
+export function checkerNames(remarks, kept) {
+  if (kept.length === 1) return [remarks || kept[0].tag];
+  const counts = new Map();
+  for (const m of kept) counts.set(m.tag, (counts.get(m.tag) || 0) + 1);
+  return kept.map((m) => {
+    const node = counts.get(m.tag) > 1 ? `${m.tag} (${m.host}:${m.port})` : m.tag;
+    return remarks ? `${remarks} | ${node}` : node;
+  });
 }
 
 // ---------- состояние ----------
 
 const state = {
-  nodes: [],            // узлы из последней подписки
-  settings: { selected: [], known: [], autoAddNew: true },
+  groups: [],
+  bridges: [],
+  self: new Set(),          // мосты, которые указывают на этот же сервер
+  settings: null,
   subscription: { lastFetch: 0, lastSuccess: 0, error: '', fromCache: false },
+  expected: new Map(),      // имя в чекере → { group, host }
   writtenCount: 0,
   warning: '',
 };
 
+const emptySettings = () => ({ groups: { selected: [], known: [] }, bridges: { selected: [], known: [] }, autoAddNew: true });
 const file = (n) => path.join(config.dataDir, n);
 
 async function writeAtomic(name, data) {
@@ -98,75 +135,127 @@ async function writeAtomic(name, data) {
 async function loadSettings() {
   try {
     const s = JSON.parse(await fs.readFile(file('settings.json'), 'utf8'));
+    if (!s.groups || !s.bridges) throw new Error('старый формат');
+    const list = (x) => (Array.isArray(x) ? x.filter((v) => typeof v === 'string') : []);
     state.settings = {
-      selected: Array.isArray(s.selected) ? s.selected : [],
-      known: Array.isArray(s.known) ? s.known : [],
+      groups: { selected: list(s.groups.selected), known: list(s.groups.known) },
+      bridges: { selected: list(s.bridges.selected), known: list(s.bridges.known) },
       autoAddNew: s.autoAddNew !== false,
     };
     return true;
-  } catch { return false; }
+  } catch {
+    state.settings = emptySettings();
+    return false;
+  }
 }
 
 const saveSettings = () => writeAtomic('settings.json', JSON.stringify(state.settings, null, 2));
 
-// Файл, который читают чекеры: только отмеченные узлы.
-async function writeNodesFile() {
-  const selected = new Set(state.settings.selected);
-  const links = state.nodes.filter((n) => selected.has(n.key)).map((n) => n.link);
-  if (links.length === 0) {
+// Какие участники группы проверяются: одиночное подключение — всегда, мост — если выбран.
+function keptMembers(g, bridgeSel) {
+  return g.members.length < 2 ? g.members : g.members.filter((m) => bridgeSel.has(m.host));
+}
+
+// Файл, который читают чекеры: выбранные группы, в них только выбранные мосты.
+async function writeCheckerFile() {
+  const groupSel = new Set(state.settings.groups.selected);
+  const bridgeSel = new Set(state.settings.bridges.selected);
+  const out = [];
+  const expected = new Map();
+  for (const g of state.groups) {
+    if (!groupSel.has(g.key)) continue;
+    const kept = keptMembers(g, bridgeSel);
+    if (!kept.length) continue;
+    out.push({ remarks: g.remarks, outbounds: kept.map((m) => m.outbound) });
+    checkerNames(g.remarks, kept).forEach((n, i) => expected.set(n, { group: g.key, host: kept[i].host }));
+  }
+  if (!out.length) {
     // пустой файл уронит чекер, поэтому оставляем прежний
-    state.warning = state.nodes.length
-      ? 'Ни один выбранный узел не найден в подписке — чекеры проверяют прежний список.'
+    state.warning = state.groups.length
+      ? 'По выбранным настройкам проверять нечего — чекеры проверяют прежний список.'
       : 'Подписка пуста или не загрузилась — чекеры проверяют прежний список.';
     return;
   }
   state.warning = '';
-  await writeAtomic('nodes.txt', links.join('\n') + '\n');
-  state.writtenCount = links.length;
+  await writeAtomic('nodes.json', JSON.stringify(out));
+  state.expected = expected;
+  state.writtenCount = expected.size;
 }
 
 async function fetchSubscription() {
   const res = await fetch(config.subscriptionUrl, {
-    headers: { 'User-Agent': config.subscriptionUserAgent, Accept: '*/*' },
+    headers: {
+      'User-Agent': config.subscriptionUserAgent,
+      Accept: 'application/json, */*',
+      'X-Hwid': config.subscriptionHwid,
+      'X-Device-OS': 'CheckerOS',
+      'X-Device-Model': 'Xray-Checker Pro Max',
+    },
     signal: AbortSignal.timeout(20000),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.text();
 }
 
+// Мост «самопроверка»: его адрес — этот же сервер.
+async function detectSelf() {
+  const self = new Set([...state.bridges].filter((h) => config.selfBridges.has(h)));
+  let ip = config.serverIp;
+  if (!ip) {
+    try {
+      ip = (await (await fetch(config.ipCheckUrl, { signal: AbortSignal.timeout(8000) })).text()).trim();
+    } catch { /* без IP определяем только по SELF_BRIDGES */ }
+  }
+  if (ip) {
+    await Promise.all(state.bridges.map(async (h) => {
+      try {
+        const addrs = await dns.lookup(h, { all: true });
+        if (addrs.some((a) => a.address === ip)) self.add(h);
+      } catch { /* не резолвится — не помечаем */ }
+    }));
+  }
+  state.self = self;
+}
+
+function mergeNew(kind, keys) {
+  const s = state.settings[kind];
+  const known = new Set(s.known);
+  let changed = false;
+  for (const k of keys) {
+    if (known.has(k)) continue;
+    s.known.push(k);
+    if (state.settings.autoAddNew) s.selected.push(k);
+    changed = true;
+  }
+  return changed;
+}
+
 let refreshing = null;
 export function refreshSubscription() {
   refreshing ??= (async () => {
     state.subscription.lastFetch = Date.now();
-    let body;
     try {
-      body = await fetchSubscription();
-      const nodes = parseSubscription(body);
-      if (!nodes.length) throw new Error('в ответе нет ни одной ссылки на узел');
-      await writeAtomic('subscription.txt', body);
+      const body = await fetchSubscription();
+      const groups = parseSubscription(body);
+      if (!groups.length) throw new Error('в подписке нет ни одного подключения');
+      await writeAtomic('subscription.json', body);
       state.subscription = { ...state.subscription, lastSuccess: Date.now(), error: '', fromCache: false };
-      state.nodes = nodes;
+      state.groups = groups;
     } catch (e) {
       state.subscription.error = `Не удалось загрузить подписку: ${e.message}`;
-      if (!state.nodes.length) {
+      if (!state.groups.length) {
         try {
-          state.nodes = parseSubscription(await fs.readFile(file('subscription.txt'), 'utf8'));
-          state.subscription.fromCache = state.nodes.length > 0;
+          state.groups = parseSubscription(await fs.readFile(file('subscription.json'), 'utf8'));
+          state.subscription.fromCache = state.groups.length > 0;
         } catch { /* кэша нет */ }
       }
     }
-    // новые узлы
-    const known = new Set(state.settings.known);
-    let changed = false;
-    for (const n of state.nodes) {
-      if (known.has(n.key)) continue;
-      known.add(n.key);
-      state.settings.known.push(n.key);
-      if (state.settings.autoAddNew) state.settings.selected.push(n.key);
-      changed = true;
-    }
-    if (changed) await saveSettings();
-    await writeNodesFile();
+    state.bridges = bridgesOf(state.groups);
+    const a = mergeNew('groups', state.groups.map((g) => g.key));
+    const b = mergeNew('bridges', state.bridges);
+    if (a || b) await saveSettings();
+    await writeCheckerFile();
+    await detectSelf();
   })().finally(() => { refreshing = null; });
   return refreshing;
 }
@@ -175,10 +264,7 @@ export function refreshSubscription() {
 
 async function checkerGet(c, p) {
   const auth = Buffer.from(`${config.checkerUser}:${config.checkerPass}`).toString('base64');
-  const res = await fetch(c.url + p, {
-    headers: { Authorization: `Basic ${auth}` },
-    signal: AbortSignal.timeout(5000),
-  });
+  const res = await fetch(c.url + p, { headers: { Authorization: `Basic ${auth}` }, signal: AbortSignal.timeout(5000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const j = await res.json();
   if (j.success === false) throw new Error(j.error || 'ошибка API');
@@ -202,40 +288,51 @@ async function readChecker(c) {
 
 export async function buildState() {
   const results = await Promise.all(config.checkers.map(readChecker));
-  const selected = new Set(state.settings.selected);
-  // имя в чекере = имя из ссылки; одинаковые имена сопоставляем по порядку
-  const byChecker = results.map((r) => {
-    const m = new Map();
+  const groupSel = new Set(state.settings.groups.selected);
+  const bridgeSel = new Set(state.settings.bridges.selected);
+
+  // результат по (группа, мост, чекер)
+  const trimmed = new Map([...state.expected].map(([n, v]) => [n.trim(), v]));
+  const res = new Map();
+  results.forEach((r, i) => {
     for (const p of r.proxies) {
-      const k = (p.name || '').trim();
-      if (!m.has(k)) m.set(k, []);
-      m.get(k).push(p);
+      const where = state.expected.get(p.name) || trimmed.get((p.name || '').trim());
+      if (!where) continue;
+      const k = `${where.group}\n${where.host}`;
+      if (!res.has(k)) res.set(k, {});
+      res.get(k)[config.checkers[i].id] = { online: !!p.online, latencyMs: p.latencyMs || 0, lastCheck: p.lastCheck || 0 };
     }
-    return m;
   });
-  const taken = results.map(() => new Map());
-  const nodes = state.nodes.map((n) => {
-    const res = {};
-    if (selected.has(n.key)) {
-      config.checkers.forEach((c, i) => {
-        const list = byChecker[i].get(n.name) || [];
-        const idx = taken[i].get(n.name) || 0;
-        taken[i].set(n.name, idx + 1);
-        const p = list[idx];
-        res[c.id] = p
-          ? { online: !!p.online, latencyMs: p.latencyMs || 0, lastCheck: p.lastCheck || 0 }
-          : null;
-      });
-    }
-    return { key: n.key, name: n.name, host: n.host, port: n.port, protocol: n.protocol, selected: selected.has(n.key), results: res };
+
+  const groups = state.groups.map((g) => {
+    const selected = groupSel.has(g.key);
+    const kept = new Set(keptMembers(g, bridgeSel).map((m) => m.host));
+    return {
+      key: g.key,
+      name: g.name,
+      standalone: g.members.length < 2,
+      selected,
+      members: g.members.map((m) => ({
+        host: m.host,
+        port: m.port,
+        tag: m.tag,
+        checked: selected && kept.has(m.host),
+        results: res.get(`${g.key}\n${m.host}`) || {},
+      })),
+    };
   });
+
   return {
-    nodes,
+    groups,
+    bridges: state.bridges.map((h) => ({
+      host: h,
+      label: config.bridgeNames.get(h) || h,
+      self: state.self.has(h),
+      selected: bridgeSel.has(h),
+    })),
     checkers: config.checkers.map((c, i) => ({
       id: c.id, label: c.label, ok: results[i].ok, error: results[i].error || '',
       interval: results[i].config?.checkInterval || null,
-      total: results[i].proxies.length,
-      online: results[i].proxies.filter((p) => p.online).length,
     })),
     settings: { autoAddNew: state.settings.autoAddNew },
     subscription: state.subscription,
@@ -258,7 +355,9 @@ function authorized(req) {
   const h = req.headers.authorization || '';
   if (!h.startsWith('Basic ')) return false;
   const [u, ...rest] = Buffer.from(h.slice(6), 'base64').toString('utf8').split(':');
-  return safeEqual(u, config.webUser) & safeEqual(rest.join(':'), config.webPass);
+  const okUser = safeEqual(u, config.webUser);
+  const okPass = safeEqual(rest.join(':'), config.webPass);
+  return okUser && okPass;
 }
 
 function send(res, code, body, type = 'application/json; charset=utf-8') {
@@ -292,13 +391,19 @@ const STATIC = {
 };
 const staticCache = Object.fromEntries(Object.entries(STATIC).map(([k, [f, t]]) => [k, [readFileSync(path.join(publicDir, f)), t]]));
 
+// узлы, которых сейчас нет в подписке, сохраняем как были
+function applySelection(kind, wanted, valid) {
+  const absent = state.settings[kind].selected.filter((k) => !valid.has(k));
+  state.settings[kind].selected = [...new Set([...wanted.filter((k) => typeof k === 'string' && valid.has(k)), ...absent])];
+}
+
 export const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
     if (url.pathname === '/healthz') {
       // чекеры стартуют только когда файл с узлами готов
-      try { await fs.access(file('nodes.txt')); return send(res, 200, 'ok', 'text/plain'); }
-      catch { return send(res, 503, 'nodes.txt ещё не создан', 'text/plain; charset=utf-8'); }
+      try { await fs.access(file('nodes.json')); return send(res, 200, 'ok', 'text/plain'); }
+      catch { return send(res, 503, 'nodes.json ещё не создан', 'text/plain; charset=utf-8'); }
     }
     if (!authorized(req)) {
       res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="xraycheck", charset="UTF-8"' });
@@ -312,16 +417,16 @@ export const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/settings') {
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') return send(res, 415, { error: 'нужен JSON' });
       const body = await readJson(req);
-      const valid = new Set(state.nodes.map((n) => n.key));
-      if (!Array.isArray(body.selected)) return send(res, 400, { error: 'selected должен быть списком' });
-      const chosen = body.selected.filter((k) => typeof k === 'string' && valid.has(k));
-      if (!chosen.length) return send(res, 400, { error: 'Выберите хотя бы один узел' });
-      // узлы, которых сейчас нет в подписке, сохраняем как были
-      const absent = state.settings.selected.filter((k) => !valid.has(k));
-      state.settings.selected = [...new Set([...chosen, ...absent])];
+      if (!Array.isArray(body.groups) || !Array.isArray(body.bridges)) return send(res, 400, { error: 'groups и bridges должны быть списками' });
+      const groupSel = new Set(body.groups);
+      const bridgeSel = new Set(body.bridges);
+      const checkedAny = state.groups.some((g) => groupSel.has(g.key) && keptMembers(g, bridgeSel).length);
+      if (!checkedAny) return send(res, 400, { error: 'Выберите хотя бы одно подключение и мост, иначе проверять нечего' });
+      applySelection('groups', body.groups, new Set(state.groups.map((g) => g.key)));
+      applySelection('bridges', body.bridges, new Set(state.bridges));
       if (typeof body.autoAddNew === 'boolean') state.settings.autoAddNew = body.autoAddNew;
       await saveSettings();
-      await writeNodesFile();
+      await writeCheckerFile();
       return send(res, 200, await buildState());
     }
     if (req.method === 'POST' && url.pathname === '/api/refresh') {
@@ -342,8 +447,9 @@ export async function start() {
   await fs.mkdir(config.dataDir, { recursive: true });
   const hadSettings = await loadSettings();
   await refreshSubscription();
-  if (!hadSettings) console.log(`Первый запуск: выбраны все узлы (${state.nodes.length})`);
-  console.log(`Узлов в подписке: ${state.nodes.length}, отдано чекерам: ${state.writtenCount}`);
+  if (!hadSettings) console.log('Первый запуск: выбраны все подключения и мосты');
+  console.log(`Подключений: ${state.groups.length}, мостов: ${state.bridges.length}, отдано чекерам: ${state.writtenCount}`);
+  if (state.self.size) console.log(`Самопроверка (этот же сервер): ${[...state.self].join(', ')}`);
   if (state.subscription.error) console.error(state.subscription.error);
   setInterval(() => refreshSubscription().catch(console.error), config.subscriptionRefresh * 1000).unref();
   server.listen(config.port, config.host, () => console.log(`Панель слушает ${config.host}:${config.port}`));
