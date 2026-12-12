@@ -1,8 +1,20 @@
 # Панель + два xray-checker. Наружу ничего не открыто:
 # панель слушает только 127.0.0.1:8080 на сервере, заходить через SSH-туннель.
+#
+# Лимиты рассчитаны на сервер с 1 vCPU и 1 ГБ, где рядом работает нода VPN:
+# если чекер упрётся в лимит, перезапустится он, а не нода.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 x-checker: &checker
   image: kutovoys/xray-checker:latest
   restart: unless-stopped
+  mem_limit: 192m
+  cpus: 0.5
+  logging: *logging
   volumes:
     - data:/data:ro
   depends_on:
@@ -24,6 +36,9 @@ services:
     build: .
     container_name: xraycheck-web
     restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
+    logging: *logging
     environment:
       SUBSCRIPTION_URL: ${SUBSCRIPTION_URL:?задайте SUBSCRIPTION_URL в .env}
       SUBSCRIPTION_REFRESH: "600"
