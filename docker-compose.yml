@@ -80,5 +80,36 @@ services:
       PROXY_DOWNLOAD_TIMEOUT: "30"
       PROXY_CHECK_CONCURRENCY: "3"
 
+  # Вход по домену с HTTPS. Не запускается, пока в .env нет COMPOSE_PROFILES=domain.
+  # Сеть хоста: так Caddy видит настоящий IP посетителя и проверяет его по ALLOW_IPS.
+  caddy:
+    image: caddy:2-alpine
+    container_name: xraycheck-caddy
+    profiles: ["domain"]
+    restart: unless-stopped
+    network_mode: host
+    mem_limit: 96m
+    cpus: 0.25
+    logging: *logging
+    environment:
+      DOMAIN: ${DOMAIN:-}
+      ALLOW_IPS: ${ALLOW_IPS:-}
+    # без домена или списка адресов не стартуем: понятная ошибка вместо пустой страницы
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        [ -n "$$DOMAIN" ] || { echo "caddy: задайте DOMAIN в .env"; exit 1; }
+        [ -n "$$ALLOW_IPS" ] || { echo "caddy: задайте ALLOW_IPS в .env — с каких адресов пускать"; exit 1; }
+        echo "caddy: https://$$DOMAIN, пускаю: $$ALLOW_IPS"
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data        # сертификаты
+      - caddy_config:/config
+    depends_on:
+      - web
+
 volumes:
   data:
+  caddy_data:
+  caddy_config:

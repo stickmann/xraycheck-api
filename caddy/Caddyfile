@@ -1,0 +1,22 @@
+# Вход на панель по домену с HTTPS. Включается строкой COMPOSE_PROFILES=domain в .env.
+# Сертификат Let's Encrypt Caddy получает сам: нужны A-запись домена на этот сервер
+# и открытые порты 80 и 443.
+{
+	admin off
+}
+
+{$DOMAIN} {
+	# пускать только с адресов из ALLOW_IPS, остальным — 403
+	@stranger not remote_ip {$ALLOW_IPS}
+	respond @stranger "Forbidden" 403
+
+	# служебная проверка для Docker, снаружи не нужна
+	respond /healthz 404
+
+	reverse_proxy 127.0.0.1:{$WEB_PORT:8080}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+}
