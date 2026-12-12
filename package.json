@@ -1,0 +1,13 @@
+{
+  "name": "xraycheck-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Панель для xray-checker: выбор узлов VPN и сводка проверок",
+  "type": "module",
+  "main": "server.js",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  }
+}

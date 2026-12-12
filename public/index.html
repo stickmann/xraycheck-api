@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Проверка узлов</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>Проверка узлов</h1>
+    <nav>
+      <button class="tab active" data-tab="status">Статус</button>
+      <button class="tab" data-tab="settings">Настройки</button>
+    </nav>
+  </header>
+
+  <main>
+    <div id="alerts"></div>
+
+    <section id="tab-status">
+      <div id="summary" class="cards"></div>
+      <div class="table-wrap">
+        <table id="status-table">
+          <thead></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="muted" id="status-foot"></p>
+    </section>
+
+    <section id="tab-settings" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Какие узлы проверять</h2>
+          <div class="actions">
+            <button id="sel-all" class="ghost">Выбрать все</button>
+            <button id="sel-none" class="ghost">Снять все</button>
+          </div>
+        </div>
+        <ul id="node-list"></ul>
+        <label class="switch">
+          <input type="checkbox" id="auto-add">
+          <span>Сразу проверять новые узлы, когда они появляются в подписке</span>
+        </label>
+        <div class="save-row">
+          <button id="save" class="primary" disabled>Сохранить</button>
+          <span id="save-msg" class="muted"></span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Подписка</h2>
+          <button id="refresh" class="ghost">Обновить сейчас</button>
+        </div>
+        <p id="sub-info" class="muted"></p>
+      </div>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

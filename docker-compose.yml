@@ -1,0 +1,63 @@
+# Панель + два xray-checker. Наружу ничего не открыто:
+# панель слушает только 127.0.0.1:8080 на сервере, заходить через SSH-туннель.
+x-checker: &checker
+  image: kutovoys/xray-checker:latest
+  restart: unless-stopped
+  volumes:
+    - data:/data:ro
+  depends_on:
+    web:
+      condition: service_healthy
+
+x-checker-env: &checker-env
+  SUBSCRIPTION_URL: file:///data/nodes.txt   # список пишет панель
+  SUBSCRIPTION_UPDATE: "true"
+  SUBSCRIPTION_UPDATE_INTERVAL: "30"         # как быстро подхватываются настройки
+  METRICS_PROTECTED: "true"
+  METRICS_USERNAME: admin
+  METRICS_PASSWORD: ${CHECKER_PASS:?задайте CHECKER_PASS в .env}
+  WEB_SHOW_DETAILS: "false"
+  LOG_LEVEL: info
+
+services:
+  web:
+    build: .
+    container_name: xraycheck-web
+    restart: unless-stopped
+    environment:
+      SUBSCRIPTION_URL: ${SUBSCRIPTION_URL:?задайте SUBSCRIPTION_URL в .env}
+      SUBSCRIPTION_REFRESH: "600"
+      CHECKERS: status=http://checker-status:2112,download=http://checker-download:2112
+      CHECKER_USER: admin
+      CHECKER_PASS: ${CHECKER_PASS}
+      WEB_USER: ${WEB_USER:-admin}
+      WEB_PASSWORD: ${WEB_PASSWORD:?задайте WEB_PASSWORD в .env}
+      TZ: Europe/Moscow
+    volumes:
+      - data:/data
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  checker-status:
+    <<: *checker
+    container_name: xraycheck-status
+    environment:
+      <<: *checker-env
+      PROXY_CHECK_METHOD: status
+      PROXY_CHECK_INTERVAL: "120"
+      PROXY_TIMEOUT: "15"
+
+  checker-download:
+    <<: *checker
+    container_name: xraycheck-download
+    environment:
+      <<: *checker-env
+      PROXY_CHECK_METHOD: download
+      PROXY_CHECK_INTERVAL: "1800"
+      PROXY_DOWNLOAD_URL: https://proof.ovh.net/files/1Mb.dat
+      PROXY_DOWNLOAD_MIN_SIZE: "524288"
+      PROXY_DOWNLOAD_TIMEOUT: "30"
+      PROXY_CHECK_CONCURRENCY: "3"
+
+volumes:
+  data:
